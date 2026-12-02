@@ -1,12 +1,14 @@
 package op
 
 import (
+	"context"
 	"errors"
 	"time"
 
 	"github.com/chengongliang/keygrid/internal/model"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var ErrNotFound = gorm.ErrRecordNotFound
@@ -251,32 +253,34 @@ func (o *Op) GetProviderGlobal(id int64) (*model.Provider, error) {
 	return &p, nil
 }
 
-// UpdateCredential 保存刷新后的凭据（明文已由调用方加密）。
-func (o *Op) UpdateCredential(c *model.Credential) error {
-	return o.DB.Save(c).Error
+// WithCredentialForRefresh 在同一行锁内重读和保存凭据。即使 Redis 租约过期，
+// 另一个刷新者也必须等前一笔事务提交后才能拿到最新的 refresh_token。
+func (o *Op) WithCredentialForRefresh(ctx context.Context, p *model.Provider, id int64, refresh func(*model.Credential) (bool, error)) error {
+	return o.DB.Transaction(func(tx *gorm.DB) error {
+		owner := tx.Model(&model.Provider{}).Select("id").
+			Where("user_id = ? AND id = ? AND kind = ? AND oauth_provider = ?", p.UserID, p.ID, "oauth", p.OAuthProvider)
+		row := tx.Model(&model.Credential{}).Where("id = ? AND provider_id IN (?)", id, owner)
+		var latest model.Credential
+		if err := row.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).First(&latest).Error; err != nil {
+			return err
+		}
+		changed, err := refresh(&latest)
+		if err != nil || !changed {
+			return err
+		}
+		return row.Select("enc_data", "expires_at", "last_refresh_at", "last_error", "status").Updates(&latest).Error
+	})
 }
 
-// MarkCredentialError 可重试错误：记录 last_error，保留原 token。
-func (o *Op) MarkCredentialError(credID int64, msg string) error {
-	return o.DB.Model(&model.Credential{}).Where("id = ?", credID).
-		Updates(map[string]any{"last_error": msg}).Error
-}
-
-// MarkCredentialRevoked 不可恢复错误：凭据置 revoked，用户需重新授权。
-func (o *Op) MarkCredentialRevoked(credID int64, reason string) error {
-	return o.DB.Model(&model.Credential{}).Where("id = ?", credID).
-		Updates(map[string]any{"status": "revoked", "last_error": reason}).Error
-}
-
-// ListRefreshDueCredentials 后台扫描：oauth 凭据中 expires_at < deadline 且 status=active 的。
-// api_key 凭据 expires_at 为 NULL，天然排除；refresh_token 为空的单个跳过（RefreshCredential 内判定）。
-func (o *Op) ListRefreshDueCredentials(deadline time.Time) ([]model.Credential, error) {
+// ListRefreshDueCredentials 后台扫描活跃 OAuth 凭据，Codex 另按最近刷新时间兜底。
+func (o *Op) ListRefreshDueCredentials(deadline, codexDeadline, codexStaleBefore time.Time) ([]model.Credential, error) {
 	var cs []model.Credential
 	err := o.DB.
 		Joins("JOIN providers ON providers.id = credentials.provider_id").
-		Where("providers.kind = ? AND providers.oauth_provider <> ''", "oauth").
-		Where("credentials.status = ?", "active").
-		Where("credentials.expires_at IS NOT NULL AND credentials.expires_at < ?", deadline).
+		Where("providers.kind = ? AND providers.oauth_provider <> '' AND credentials.status = ?", "oauth", "active").
+		Where(`(providers.oauth_provider <> 'openai' AND credentials.expires_at <= ?) OR
+			(providers.oauth_provider = 'openai' AND (credentials.expires_at <= ? OR
+			credentials.last_refresh_at IS NULL OR credentials.last_refresh_at <= ?))`, deadline, codexDeadline, codexStaleBefore).
 		Find(&cs).Error
 	return cs, err
 }

@@ -480,12 +480,7 @@ func buildUpstreamChatProbeReq(ctx context.Context, p *model.Provider, secret, a
 			req.Header.Set(k, vs[0])
 		}
 	} else if relay.IsCodexProvider(p) {
-		req.Header.Set("Accept", "text/event-stream")
-		req.Header.Set("originator", "codex_cli_rs")
-		req.Header.Set("User-Agent", "codex_cli_rs/0.136.0")
-		if accountID != "" {
-			req.Header.Set("chatgpt-account-id", accountID)
-		}
+		req.Header = relay.CodexUpstreamHeaders(secret, accountID, "")
 	}
 	return req, nil
 }

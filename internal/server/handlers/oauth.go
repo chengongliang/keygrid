@@ -339,6 +339,10 @@ func (h *OAuthHandler) saveTokenSet(p *model.Provider, tok *oauth.TokenSet) erro
 		EncData:    enc,
 		Status:     "active",
 	}
+	if p.OAuthProvider == "openai" {
+		now := time.Now()
+		cred.LastRefreshAt = &now
+	}
 	if !tok.ExpiresAt.IsZero() {
 		cred.ExpiresAt = &tok.ExpiresAt
 	}

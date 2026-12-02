@@ -13,7 +13,7 @@ import (
 // 同一个 UA（Go-http-client/1.1）出现而被上游按指纹限流。
 //
 // Codex 渠道例外：ChatGPT 后端强依赖 codex_cli_rs 与 originator 头（见
-// codexUpstreamHeaders），默认保持调用点自带的固定值，渠道上可显式改为
+// CodexUpstreamHeaders），默认保持调用点自带的固定值，渠道上可显式改为
 // forward / custom 覆盖。
 const (
 	// UAModeCustom 用渠道自定义 UA（providers.user_agent）

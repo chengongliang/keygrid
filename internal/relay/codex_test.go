@@ -185,6 +185,9 @@ func TestUpstreamCallCodexNonStream(t *testing.T) {
 		gotAcct = r.Header.Get("chatgpt-account-id")
 		gotOriginator = r.Header.Get("originator")
 		gotUA = r.Header.Get("User-Agent")
+		if version := r.Header.Get("Version"); version != "0.167.1" {
+			t.Errorf("Version = %q", version)
+		}
 		gotSession = r.Header.Get("session_id")
 		_ = json.NewDecoder(r.Body).Decode(&gotBody)
 
@@ -217,7 +220,7 @@ func TestUpstreamCallCodexNonStream(t *testing.T) {
 	if status != 200 {
 		t.Fatalf("status = %d", status)
 	}
-	if gotAuth != "Bearer tok-1" || gotAcct != "acct-9" || gotOriginator != "codex_cli_rs" || gotUA != "codex_cli_rs/0.154.0" || gotSession != "cache-session" {
+	if gotAuth != "Bearer tok-1" || gotAcct != "acct-9" || gotOriginator != "codex_cli_rs" || gotUA != "codex_cli_rs/0.167.1" || gotSession != "cache-session" {
 		t.Fatalf("headers: auth=%q acct=%q originator=%q ua=%q session=%q", gotAuth, gotAcct, gotOriginator, gotUA, gotSession)
 	}
 	if gotBody["stream"] != true || gotBody["store"] != false {

@@ -37,7 +37,7 @@ import (
 
 const (
 	codexOriginator    = "codex_cli_rs"
-	codexUserAgent     = "codex_cli_rs/0.154.0"
+	codexCLIVersion    = "0.167.1"
 	codexAccountHeader = "chatgpt-account-id"
 
 	codexDefaultInstructions = "You are a coding agent. Use the provided tools to complete the user's coding task. Inspect the repository before editing, make only necessary changes, preserve existing user changes, and verify your work with relevant tests."
@@ -1067,14 +1067,15 @@ func AggregateCodexStreamOnDelta(r io.Reader, onDelta func(contentDelta, reasoni
 
 // ---- 上游调用 ----
 
-// codexUpstreamHeaders Codex 上游请求头（9router transport.headers + chatgpt-account-id）。
-func codexUpstreamHeaders(token, accountID, sessionID string) http.Header {
+// CodexUpstreamHeaders Codex 上游请求头（9router transport.headers + chatgpt-account-id）。
+func CodexUpstreamHeaders(token, accountID, sessionID string) http.Header {
 	h := http.Header{}
 	h.Set("Content-Type", "application/json")
 	h.Set("Authorization", "Bearer "+token)
 	h.Set("Accept", "text/event-stream")
 	h.Set("originator", codexOriginator)
-	h.Set("User-Agent", codexUserAgent)
+	h.Set("User-Agent", codexOriginator+"/"+codexCLIVersion)
+	h.Set("Version", codexCLIVersion)
 	if accountID != "" {
 		h.Set(codexAccountHeader, accountID)
 	}
@@ -1109,12 +1110,8 @@ func (h *Handler) upstreamCallCodex(
 	if err != nil {
 		return 0, UsageRecord{}, err
 	}
-	for k, vs := range codexUpstreamHeaders(token, accountID, codexSessionFromBody(body)) {
-		for _, v := range vs {
-			req.Header.Add(k, v)
-		}
-	}
-	// UA 策略：默认（ua 为空）保持 codexUpstreamHeaders 的固定 codex_cli_rs；
+	req.Header = CodexUpstreamHeaders(token, accountID, codexSessionFromBody(body))
+	// UA 策略：默认（ua 为空）保持 CodexUpstreamHeaders 的固定 codex_cli_rs；
 	// 渠道显式配 custom/forward 时覆盖（上游强依赖该头，谨慎使用）。
 	if ua != "" {
 		req.Header.Set("User-Agent", ua)

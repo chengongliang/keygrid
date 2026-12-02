@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -105,8 +106,8 @@ func (OpenAI) Resolve(ctx context.Context, cb oauth.Callbacks, temp map[string]s
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
-	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("token exchange failed: %s", string(body))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("token exchange failed (HTTP %d)", resp.StatusCode)
 	}
 	var data struct {
 		AccessToken  string `json:"access_token"`
@@ -118,10 +119,10 @@ func (OpenAI) Resolve(ctx context.Context, cb oauth.Callbacks, temp map[string]s
 		return nil, fmt.Errorf("token response: %w", err)
 	}
 	if data.AccessToken == "" {
-		return nil, fmt.Errorf("token exchange missing access_token: %s", string(body))
+		return nil, fmt.Errorf("token exchange missing access_token")
 	}
 	// 9router mapTokens: chatgpt account 信息从 id_token 提取（accountId/plan/email）。
-	return newTokenSet(data.AccessToken, data.RefreshToken, data.ExpiresIn, chatgptExtra(data.IDToken), nowFunc(cb)), nil
+	return newTokenSet(data.AccessToken, data.RefreshToken, data.ExpiresIn, chatgptExtra(data.IDToken, data.AccessToken, ""), nowFunc(cb)), nil
 }
 
 // Refresh JSON body（9router REFRESH 8521.Wm refreshCodexToken：JSON + client_id，
@@ -157,8 +158,8 @@ func (OpenAI) Refresh(ctx context.Context, cb oauth.Callbacks, tok *oauth.TokenS
 		ExpiresIn    int    `json:"expires_in"`
 		Error        string `json:"error"`
 	}
-	_ = json.Unmarshal(body, &data)
-	if data.AccessToken == "" {
+	decodeErr := json.Unmarshal(body, &data)
+	if decodeErr != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 || data.AccessToken == "" {
 		return nil, &oauth.RefreshError{Body: string(body), Status: resp.StatusCode, OAuthError: data.Error}
 	}
 	rt := data.RefreshToken
@@ -166,19 +167,13 @@ func (OpenAI) Refresh(ctx context.Context, cb oauth.Callbacks, tok *oauth.TokenS
 		rt = tok.RefreshToken
 	}
 	// id_token 可能轮换：拿得到就用新的 account 信息，否则保留原 extra。
-	extra := tok.Extra
-	if data.IDToken != "" {
-		if e := chatgptExtra(data.IDToken); len(e) > 0 {
-			extra = mergeExtra(extra, e)
-		}
-	}
+	extra := mergeExtra(tok.Extra, chatgptExtra(data.IDToken, data.AccessToken, tok.Extra["email"]))
 	return newTokenSet(data.AccessToken, rt, data.ExpiresIn, extra, nowFunc(cb)), nil
 }
 
-// NeedsRefresh 9router registry: codex refreshLeadMs=432000000 (5 天)。
-// 平台侧仍由通用 lead+后台扫描兜底，这里按默认提前量即可。
-func (OpenAI) NeedsRefresh(tok *oauth.TokenSet, lead time.Duration) bool {
-	return defaultNeedsRefresh(tok, lead)
+// NeedsRefresh 使用 Codex 专属的到期提前量。
+func (OpenAI) NeedsRefresh(tok *oauth.TokenSet, _ time.Duration) bool {
+	return defaultNeedsRefresh(tok, oauth.CodexRefreshLead)
 }
 
 // ---- pkce 工具 ----
@@ -212,9 +207,15 @@ func pkceRedirectURI(cb oauth.Callbacks) string {
 // claims["https://api.openai.com/auth"] 下（chatgpt_account_id/chatgpt_plan_type），
 // 并回退顶层 account_id。
 type chatgptClaims struct {
-	AccountID string
-	PlanType  string
-	Email     string
+	Email             string `json:"email"`
+	AccountID         string `json:"account_id"`
+	PlanType          string `json:"plan_type"`
+	PreferredUsername string `json:"preferred_username"`
+	Subject           string `json:"sub"`
+	Auth              struct {
+		AccountID string `json:"chatgpt_account_id"`
+		PlanType  string `json:"chatgpt_plan_type"`
+	} `json:"https://api.openai.com/auth"`
 }
 
 func parseChatGPTClaims(idToken string) chatgptClaims {
@@ -235,30 +236,22 @@ func parseChatGPTClaims(idToken string) chatgptClaims {
 			return out
 		}
 	}
-	var claims struct {
-		Email      string         `json:"email"`
-		AccountID  string         `json:"account_id"`
-		OpenAIAuth map[string]any `json:"https://api.openai.com/auth"`
+	if err := json.Unmarshal(payload, &out); err != nil {
+		return chatgptClaims{}
 	}
-	if err := json.Unmarshal(payload, &claims); err != nil {
-		return out
-	}
-	out.Email = claims.Email
-	out.AccountID = claims.AccountID
-	if claims.OpenAIAuth != nil {
-		if v, ok := claims.OpenAIAuth["chatgpt_account_id"].(string); ok && v != "" {
-			out.AccountID = v
-		}
-		if v, ok := claims.OpenAIAuth["chatgpt_plan_type"].(string); ok {
-			out.PlanType = v
-		}
-	}
+	out.AccountID = cmp.Or(out.Auth.AccountID, out.AccountID)
+	out.PlanType = cmp.Or(out.Auth.PlanType, out.PlanType)
 	return out
 }
 
 // chatgptExtra id_token → TokenSet.Extra（relay 拼 chatgpt-account-id 头用）。
-func chatgptExtra(idToken string) map[string]string {
+func chatgptExtra(idToken, accessToken, previousEmail string) map[string]string {
 	c := parseChatGPTClaims(idToken)
+	c.Email = cmp.Or(c.Email, previousEmail)
+	if c.Email == "" {
+		access := parseChatGPTClaims(accessToken)
+		c.Email = cmp.Or(access.Email, access.PreferredUsername, access.Subject)
+	}
 	extra := map[string]string{}
 	if c.AccountID != "" {
 		extra["chatgptAccountId"] = c.AccountID

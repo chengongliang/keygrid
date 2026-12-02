@@ -160,3 +160,25 @@ func TestParseChatGPTClaimsFallbacks(t *testing.T) {
 		t.Fatalf("empty token should yield empty: %+v", c)
 	}
 }
+
+func TestCodexAccountMetadataFallback(t *testing.T) {
+	access := codexTestJWT(t, map[string]any{"preferred_username": "dev@example.com", "sub": "user-1"})
+	id := codexTestJWT(t, map[string]any{"plan_type": "team"})
+	extra := chatgptExtra(id, access, "")
+	if extra["email"] != "dev@example.com" || extra["chatgptPlanType"] != "team" {
+		t.Fatalf("fallback metadata = %v", extra)
+	}
+}
+
+func TestCodexRefreshPreservesOmittedFields(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"access_token":"new","expires_in":3600}`))
+	}))
+	defer server.Close()
+	tok, err := (OpenAI{}).Refresh(t.Context(), oauth.Callbacks{HTTPClient: rewriteHTTPClient(server.URL)}, &oauth.TokenSet{
+		RefreshToken: "rt", Extra: map[string]string{"chatgptAccountId": "acct", "email": "dev@example.com"},
+	})
+	if err != nil || tok.RefreshToken != "rt" || tok.Extra["chatgptAccountId"] != "acct" || tok.Extra["email"] != "dev@example.com" {
+		t.Fatalf("omitted token fields lost: %v", err)
+	}
+}

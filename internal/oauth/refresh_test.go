@@ -24,33 +24,28 @@ func TestSchedulerDefaults(t *testing.T) {
 	}
 }
 
-func TestScanOnceSkips(t *testing.T) {
-	// 无凭据时静默 0
-	s := NewScheduler(nil, nil, 0)
-	if s.Op != nil {
-		t.Fatal("precondition")
-	}
-	// ScanOnce 需要 Op；这里只验证构造路径不 panic
-	_ = s
-}
-
-// ---- 通用提前量判定（relay/oauth.go 逻辑的 oauth 侧镜像）----
-
-func tokenNeedsBailoutLogic(expiresAt time.Time, lead time.Duration) bool {
-	if expiresAt.IsZero() {
-		return false
-	}
-	return time.Until(expiresAt) <= lead
-}
-
-func TestTokenNeedsBailout(t *testing.T) {
-	if tokenNeedsBailoutLogic(time.Time{}, time.Minute) {
-		t.Fatal("zero expires_at must not trigger")
-	}
-	if tokenNeedsBailoutLogic(time.Now().Add(time.Hour), time.Minute) {
-		t.Fatal("far-future token must not trigger")
-	}
-	if !tokenNeedsBailoutLogic(time.Now().Add(30*time.Second), time.Minute) {
-		t.Fatal("near-expiry token must trigger")
+func TestRefreshDue(t *testing.T) {
+	now := time.Now()
+	stale := now.Add(-8 * 24 * time.Hour)
+	for _, tc := range []struct {
+		name, provider string
+		expires        time.Time
+		last           *time.Time
+		want           bool
+	}{
+		{"Codex 到期前十分钟", "openai", now.Add(10 * time.Minute), &now, true},
+		{"Codex 窗口外", "openai", now.Add(10*time.Minute + time.Second), &now, false},
+		{"Codex 八天未刷新", "openai", now.Add(time.Hour), &stale, true},
+		{"Codex 旧凭据无刷新时间", "openai", time.Time{}, nil, true},
+		{"Codex 无过期时间但刚刷新", "openai", time.Time{}, &now, false},
+		{"其他渠道使用配置提前量", "kimi", now.Add(8 * time.Minute), nil, false},
+		{"其他渠道临期", "kimi", now.Add(5 * time.Minute), nil, true},
+		{"其他渠道无过期时间", "kimi", time.Time{}, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := RefreshDue(tc.provider, tc.expires, tc.last, now, 5*time.Minute); got != tc.want {
+				t.Errorf("RefreshDue = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

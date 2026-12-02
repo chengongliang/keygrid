@@ -187,12 +187,7 @@ func probeUpstream(ctx context.Context, client *http.Client, p *model.Provider, 
 			req.Header.Set(k, vs[0])
 		}
 	} else if relay.IsCodexProvider(p) {
-		// 9router codex transport.headers + chatgpt-account-id
-		req.Header.Set("originator", "codex_cli_rs")
-		req.Header.Set("User-Agent", "codex_cli_rs/0.136.0")
-		if accountID := extra["chatgptAccountId"]; accountID != "" {
-			req.Header.Set("chatgpt-account-id", accountID)
-		}
+		req.Header = relay.CodexUpstreamHeaders(secret, extra["chatgptAccountId"], "")
 	}
 
 	start := time.Now()
