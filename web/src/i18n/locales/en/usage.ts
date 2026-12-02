@@ -36,10 +36,14 @@ const usage = {
     inputLegend: 'Input tokens (prompt)\nStacked by calendar day (Asia/Shanghai)',
     outputLegend: 'Output tokens (completion)\nStacked by calendar day (Asia/Shanghai)',
     reqLegend: 'Relay requests per day',
+    inputLegendHourly: 'Input tokens (prompt)\nStacked by hour (Asia/Shanghai)',
+    outputLegendHourly: 'Output tokens (completion)\nStacked by hour (Asia/Shanghai)',
+    reqLegendHourly: 'Relay requests per hour',
   },
 
-  // ---- Daily trend ----
+  // ---- Trend ----
   dailyTrend: 'Daily trend',
+  hourlyTrend: 'Hourly trend',
   input: 'Input',
   output: 'Output',
 

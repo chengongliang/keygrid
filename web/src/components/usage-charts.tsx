@@ -70,8 +70,10 @@ export function presetRange(key: string): DateRange {
   switch (key) {
     case 'today':
       return { from: dayStart(0), to: addDaysISO(dayStart(0), 1) }
-    case '24h':
-      return { from: addDaysISO(new Date().toISOString(), -1), to: new Date().toISOString() }
+    case '24h': {
+      const now = new Date().toISOString()
+      return { from: addDaysISO(now, -1), to: now }
+    }
     case '7d':
       return { from: dayStart(-6), to: addDaysISO(dayStart(-6), 7) }
     case '30d':
@@ -96,6 +98,59 @@ function fmtDayCN(iso: string): string {
 }
 export function rangeLabel(r: DateRange): string {
   return `${fmtDayCN(r.from)} ~ ${fmtDayCN(new Date(Date.parse(r.to) - 1).toISOString())}`
+}
+
+// 判断区间是否使用按小时（H）横轴：今天 / 24H，或自定义单日（跨度 ≤ 24h）
+export function isHourlyRange(r: RangeSel): boolean {
+  if (r.key === 'today' || r.key === '24h') return true
+  const span = Date.parse(r.to) - Date.parse(r.from)
+  return Number.isFinite(span) && span > 0 && span <= 86400e3
+}
+
+// 按小时（Asia/Shanghai）组装趋势柱状图数据：
+// 利用 /usage/hourly 返回的 (dow, hour) 桶（区间 ≤ 7 天时唯一），沿 [from, to) 补齐连续每小时槽位；
+// 横轴展示 HH:00，悬停标题附带月/日（M/D HH:00），24H 跨午夜时无歧义。
+export function buildHourlyTrend(
+  range: DateRange,
+  hourRows: UsageHourRow[],
+  metric: string,
+  labels: { input: string; output: string; requests: string },
+): { label: string; tipTitle: string; segs: BarSeg[] }[] {
+  if (hourRows.length === 0) return []
+  const fromMs = Date.parse(range.from)
+  const toMs = Date.parse(range.to)
+  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs <= fromMs) return []
+
+  const bySlot = new Map<string, UsageHourRow>()
+  for (const r of hourRows) bySlot.set(`${r.dow}-${r.hour}`, r)
+
+  const HOUR_MS = 3600e3
+  // to 为开区间 [from, to)，最后一个有效时刻取 toMs - 1
+  const startSlot = Math.floor((fromMs + SH_MS) / HOUR_MS) * HOUR_MS
+  const endSlot = Math.floor((toMs - 1 + SH_MS) / HOUR_MS) * HOUR_MS
+
+  const out: { label: string; tipTitle: string; segs: BarSeg[] }[] = []
+  for (let t = startSlot; t <= endSlot; t += HOUR_MS) {
+    const d = new Date(t)
+    const dow = d.getUTCDay()
+    const h = d.getUTCHours()
+    const hh = String(h).padStart(2, '0')
+    const row = bySlot.get(`${dow}-${h}`)
+    const prompt = row?.prompt_tokens ?? 0
+    const completion = row?.completion_tokens ?? 0
+    const requests = row?.requests ?? 0
+    out.push({
+      label: `${hh}:00`,
+      tipTitle: `${d.getUTCMonth() + 1}/${d.getUTCDate()} ${hh}:00`,
+      segs: metric === 'tokens'
+        ? [
+            { key: 'in', label: labels.input, value: prompt, color: COLOR_IN },
+            { key: 'out', label: labels.output, value: completion, color: COLOR_OUT },
+          ]
+        : [{ key: 'req', label: labels.requests, value: requests, color: COLOR_OUT }],
+    })
+  }
+  return out
 }
 
 // ---- 悬停详情（纯 CSS tooltip）----
@@ -302,7 +357,7 @@ const hoverAt = (e: { clientX: number; clientY: number }) => ({ x: e.clientX, y:
 export interface BarSeg { key: string; value: number; color: string; label: string }
 
 export function StackedBarChart({ data, height = 190, tipUnit }: {
-  data: { label: string; segs: BarSeg[] }[]
+  data: { label: string; tipTitle?: string; segs: BarSeg[] }[]
   height?: number
   tipUnit?: string
 }) {
@@ -318,7 +373,7 @@ export function StackedBarChart({ data, height = 190, tipUnit }: {
   const u = tipUnit ?? ''
 
   const yTicks = [1, 0.5, 0].map((f) => ({ f, y: P.t + ih * (1 - f) }))
-  // 柱子多时隔几个标一个日期
+  // 柱子多时隔几个标一个刻度
   const labelStep = Math.max(1, Math.ceil(n / 12))
 
   return (
@@ -334,9 +389,11 @@ export function StackedBarChart({ data, height = 190, tipUnit }: {
         const x = P.l + slot * i + (slot - bw) / 2
         let acc = 0
         return (
-          <g key={d.label + i}
+          <g key={(d.tipTitle ?? d.label) + i}
             onMouseEnter={(e) => setHover({ i, ...hoverAt(e) })}
             onMouseLeave={() => setHover((h) => (h?.i === i ? null : h))}>
+            {/* 整列命中热区：空小时或极矮柱子也能悬停查看详情 */}
+            <rect x={P.l + slot * i} y={P.t} width={slot} height={ih} fill="var(--muted)" opacity={hover?.i === i ? 0.08 : 0} />
             {d.segs.map((s) => {
               const h = (s.value / max) * ih
               const y = P.t + ih - acc - h
@@ -357,7 +414,7 @@ export function StackedBarChart({ data, height = 190, tipUnit }: {
         <ChartTip hover={{
           x: hover.x,
           y: hover.y,
-          title: data[hover.i].label,
+          title: data[hover.i].tipTitle ?? data[hover.i].label,
           rows: data[hover.i].segs.map((s) => ({ color: s.color, label: s.label, value: `${fmtInt(s.value)}${u}` })),
         }} />
       )}

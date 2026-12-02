@@ -36,10 +36,14 @@ const usage = {
     inputLegend: '输入 Tokens（prompt）\n按自然日（Asia/Shanghai）堆叠',
     outputLegend: '输出 Tokens（completion）\n按自然日（Asia/Shanghai）堆叠',
     reqLegend: '每日中转请求次数',
+    inputLegendHourly: '输入 Tokens（prompt）\n按小时（Asia/Shanghai）堆叠',
+    outputLegendHourly: '输出 Tokens（completion）\n按小时（Asia/Shanghai）堆叠',
+    reqLegendHourly: '每小时中转请求次数',
   },
 
-  // ---- 每日趋势 ----
+  // ---- 趋势 ----
   dailyTrend: '每日趋势',
+  hourlyTrend: '每小时趋势',
   input: '输入',
   output: '输出',
 

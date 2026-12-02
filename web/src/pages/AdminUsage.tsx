@@ -5,7 +5,7 @@ import { api, type PlatformUsageAggRow, type TopUserRow, type UsageHourRow } fro
 import {
   COLOR_IN, COLOR_OUT, PALETTE,
   Donut, HourHeatmap, KpiCard, LegendDot, LegendList, Pagination, RangeBar, Segmented, StackedBarChart,
-  dayLabel, fmtCompact, fmtInt, pctDelta, prevRange, presetRange, rangeLabel,
+  buildHourlyTrend, dayLabel, fmtCompact, fmtInt, isHourlyRange, pctDelta, prevRange, presetRange, rangeLabel,
   type RangeSel,
 } from '@/components/usage-charts'
 
@@ -86,7 +86,15 @@ export default function AdminUsage() {
 
   const failRate = cur.requests > 0 ? (cur.failed / cur.requests) * 100 : 0
 
+  const hourly = isHourlyRange(range)
   const trend = useMemo(() => {
+    if (hourly) {
+      return buildHourlyTrend(range, hourRows, trendMetric, {
+        input: t('adminUsage.labelIn'),
+        output: t('adminUsage.labelOut'),
+        requests: t('adminUsage.requests'),
+      })
+    }
     const m = new Map<string, { prompt: number; completion: number; requests: number }>()
     for (const r of dayRows) {
       const v = m.get(r.day) ?? { prompt: 0, completion: 0, requests: 0 }
@@ -104,7 +112,7 @@ export default function AdminUsage() {
           ]
         : [{ key: 'req', label: t('adminUsage.requests'), value: v.requests, color: COLOR_OUT }],
     }))
-  }, [dayRows, trendMetric, t])
+  }, [hourly, range, hourRows, dayRows, trendMetric, t])
 
   // 模型分布（Top7 + 其他）
   const modelDonut = useMemo(() => {
@@ -207,18 +215,18 @@ export default function AdminUsage() {
       </div>
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-5">
-        {/* 每日趋势 */}
+        {/* 趋势（单日/24H 按小时，多日按日） */}
         <div className="card lg:col-span-3">
           <div className="mb-3 flex items-center justify-between gap-2">
             <h3 className="flex items-center gap-3 text-sm font-medium">
-              {t('adminUsage.trend.title')}
+              {hourly ? t('adminUsage.trend.hourlyTitle') : t('adminUsage.trend.title')}
               <span className="flex items-center gap-3">
                 {trendMetric === 'tokens'
                   ? (<>
-                      <LegendDot color={COLOR_IN} label={t('adminUsage.labelIn')} hint={t('adminUsage.trend.inHint')} />
-                      <LegendDot color={COLOR_OUT} label={t('adminUsage.labelOut')} hint={t('adminUsage.trend.outHint')} />
+                      <LegendDot color={COLOR_IN} label={t('adminUsage.labelIn')} hint={hourly ? t('adminUsage.trend.inHintHourly') : t('adminUsage.trend.inHint')} />
+                      <LegendDot color={COLOR_OUT} label={t('adminUsage.labelOut')} hint={hourly ? t('adminUsage.trend.outHintHourly') : t('adminUsage.trend.outHint')} />
                     </>)
-                  : <LegendDot color={COLOR_OUT} label={t('adminUsage.requests')} hint={t('adminUsage.trend.reqHint')} />}
+                  : <LegendDot color={COLOR_OUT} label={t('adminUsage.requests')} hint={hourly ? t('adminUsage.trend.reqHintHourly') : t('adminUsage.trend.reqHint')} />}
               </span>
             </h3>
             <Segmented options={metricOpts} value={trendMetric} onChange={setTrendMetric} />

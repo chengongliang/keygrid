@@ -39,12 +39,16 @@ const adminUsage = {
     costHint: '全平台按模型定价计算的费用（USD）\n未定价模型不计费\n环比 = 较上一等长周期',
     share: '{{p}}% 占比',
   },
-  // ---- 每日趋势 ----
+  // ---- 趋势 ----
   trend: {
     title: '每日趋势',
+    hourlyTitle: '每小时趋势',
     inHint: '输入 Tokens（prompt）\n按自然日（Asia/Shanghai）堆叠',
     outHint: '输出 Tokens（completion）\n按自然日（Asia/Shanghai）堆叠',
     reqHint: '每日中转请求次数',
+    inHintHourly: '输入 Tokens（prompt）\n按小时（Asia/Shanghai）堆叠',
+    outHintHourly: '输出 Tokens（completion）\n按小时（Asia/Shanghai）堆叠',
+    reqHintHourly: '每小时中转请求次数',
   },
   // ---- 分布图 / TOP / 热力图标题 ----
   donut: {

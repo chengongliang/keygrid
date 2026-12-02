@@ -6,7 +6,7 @@ import { api, type ApiKey, type UsageAggRow, type UsageByKeyRow, type UsageByMod
 import {
   COLOR_IN, COLOR_OUT, PALETTE,
   Donut, HourHeatmap, KpiCard, LegendDot, LegendList, Pagination, RangeBar, Segmented, StackedBarChart,
-  dayLabel, fmtCompact, fmtInt, pctDelta, prevRange, presetRange, rangeLabel,
+  buildHourlyTrend, dayLabel, fmtCompact, fmtInt, isHourlyRange, pctDelta, prevRange, presetRange, rangeLabel,
   type RangeSel,
 } from '@/components/usage-charts'
 
@@ -150,8 +150,16 @@ export default function Usage() {
   const delta = (k: keyof ReturnType<typeof sumUp>) => pctDelta(cur[k], prev[k])
   const prevLabel = rangeLabel(prevRange(range))
 
-  // ---- 每日趋势（输入/输出堆叠）----
+  // ---- 趋势（今天 / 24H / 单日按小时 H；多日按自然日）----
+  const hourly = isHourlyRange(range)
   const trend = useMemo(() => {
+    if (hourly) {
+      return buildHourlyTrend(range, hourRows, trendMetric, {
+        input: t('usage.input'),
+        output: t('usage.output'),
+        requests: t('usage.requests'),
+      })
+    }
     const m = new Map<string, { prompt: number; completion: number; requests: number }>()
     for (const r of rows) {
       const v = m.get(r.day) ?? { prompt: 0, completion: 0, requests: 0 }
@@ -169,7 +177,7 @@ export default function Usage() {
           ]
         : [{ key: 'req', label: t('usage.requests'), value: v.requests, color: COLOR_OUT }],
     }))
-  }, [rows, trendMetric, t])
+  }, [hourly, range, hourRows, rows, trendMetric, t])
 
   // ---- 模型分布（Top7 + 其他）----
   const donutData = useMemo(() => {
@@ -279,18 +287,18 @@ export default function Usage() {
           </div>
 
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-5">
-            {/* 每日趋势 */}
+            {/* 趋势（单日/24H 按小时，多日按日） */}
             <div className="card lg:col-span-3">
               <div className="mb-3 flex items-center justify-between gap-2">
                 <h3 className="flex items-center gap-3 text-sm font-medium">
-                  {t('usage.dailyTrend')}
+                  {hourly ? t('usage.hourlyTrend') : t('usage.dailyTrend')}
                   <span className="flex items-center gap-3">
                     {trendMetric === 'tokens'
                       ? (<>
-                          <LegendDot color={COLOR_IN} label={t('usage.input')} hint={t('usage.hint.inputLegend')} />
-                          <LegendDot color={COLOR_OUT} label={t('usage.output')} hint={t('usage.hint.outputLegend')} />
+                          <LegendDot color={COLOR_IN} label={t('usage.input')} hint={hourly ? t('usage.hint.inputLegendHourly') : t('usage.hint.inputLegend')} />
+                          <LegendDot color={COLOR_OUT} label={t('usage.output')} hint={hourly ? t('usage.hint.outputLegendHourly') : t('usage.hint.outputLegend')} />
                         </>)
-                      : <LegendDot color={COLOR_OUT} label={t('usage.requests')} hint={t('usage.hint.reqLegend')} />}
+                      : <LegendDot color={COLOR_OUT} label={t('usage.requests')} hint={hourly ? t('usage.hint.reqLegendHourly') : t('usage.hint.reqLegend')} />}
                   </span>
                 </h3>
                 <Segmented options={metricOpts} value={trendMetric} onChange={setTrendMetric} />

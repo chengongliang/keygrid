@@ -39,12 +39,16 @@ const adminUsage = {
     costHint: 'Platform-wide cost priced per model (USD)\nUnpriced models are not billed\nDelta vs previous equal-length period',
     share: '{{p}}% of total',
   },
-  // ---- Daily trend ----
+  // ---- Trend ----
   trend: {
     title: 'Daily trend',
+    hourlyTitle: 'Hourly trend',
     inHint: 'Input tokens (prompt)\nStacked by calendar day (Asia/Shanghai)',
     outHint: 'Output tokens (completion)\nStacked by calendar day (Asia/Shanghai)',
     reqHint: 'Daily relay requests',
+    inHintHourly: 'Input tokens (prompt)\nStacked by hour (Asia/Shanghai)',
+    outHintHourly: 'Output tokens (completion)\nStacked by hour (Asia/Shanghai)',
+    reqHintHourly: 'Hourly relay requests',
   },
   // ---- Donut / TOP / heatmap titles ----
   donut: {
