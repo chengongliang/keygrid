@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -57,6 +58,18 @@ func extractUsageFromJSON(data []byte) UsageRecord {
 // streamPassthrough SSE 透传：逐 chunk 写回客户端，同时提取最后带 usage 的 chunk 记账。
 // OpenAI 约定：`data: {...,"usage":{...}}` 行，最后一块 usage 非空；流以 `data: [DONE]` 结束。
 func streamPassthrough(w http.ResponseWriter, upResp *http.Response) (int, UsageRecord, error) {
+	// 上游忽略 stream 返回整体 JSON（部分兼容实现如此）：按非流式原样回传。
+	// 照常按 SSE 逐行写出时，客户端只收到「空事件流」，既看不到正文也无法定位原因。
+	if ct := upResp.Header.Get("Content-Type"); strings.Contains(strings.ToLower(ct), "json") {
+		body, err := io.ReadAll(upResp.Body)
+		if err != nil {
+			return upResp.StatusCode, UsageRecord{}, err
+		}
+		u, _ := extractChunkUsage(body)
+		writeUpstreamJSON(w, upResp, body)
+		return upResp.StatusCode, u, nil
+	}
+
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		return 0, UsageRecord{}, errors.New("streaming unsupported by writer")
@@ -76,20 +89,24 @@ func streamPassthrough(w http.ResponseWriter, upResp *http.Response) (int, Usage
 		if _, err := w.Write(append(line, '\n')); err != nil {
 			return false
 		}
-		if ev, ok := parseSSELine(line); ok {
-			if u, found := extractChunkUsage(ev); found {
-				// 累积合并：openai 最后 chunk 带完整 usage；anthropic 的 input/output
-				// tokens 分散在 message_start / message_delta 两个事件，取 max 归并
-				if u.PromptTokens > lastUsage.PromptTokens {
-					lastUsage.PromptTokens = u.PromptTokens
+		// 字节预筛：直通热路径上大多数行（delta 事件）不含 usage，
+		// 命中才做 JSON 解析，避免每个 token 都 unmarshal 一次。
+		if bytes.Contains(line, usageFieldToken) {
+			if ev, ok := parseSSELine(line); ok {
+				if u, found := extractChunkUsage(ev); found {
+					// 累积合并：openai 最后 chunk 带完整 usage；anthropic 的 input/output
+					// tokens 分散在 message_start / message_delta 两个事件，取 max 归并
+					if u.PromptTokens > lastUsage.PromptTokens {
+						lastUsage.PromptTokens = u.PromptTokens
+					}
+					if u.CompletionTokens > lastUsage.CompletionTokens {
+						lastUsage.CompletionTokens = u.CompletionTokens
+					}
+					if u.Model != "" {
+						lastUsage.Model = u.Model
+					}
+					lastUsage.Found = true
 				}
-				if u.CompletionTokens > lastUsage.CompletionTokens {
-					lastUsage.CompletionTokens = u.CompletionTokens
-				}
-				if u.Model != "" {
-					lastUsage.Model = u.Model
-				}
-				lastUsage.Found = true
 			}
 		}
 		flusher.Flush()
@@ -130,6 +147,9 @@ func streamPassthrough(w http.ResponseWriter, upResp *http.Response) (int, Usage
 }
 
 var errClientGone = errors.New("client gone")
+
+// usageFieldToken usage 字段的字节探测串（SSE 直通热路径预筛）。
+var usageFieldToken = []byte(`"usage"`)
 
 func indexByte(b []byte, c byte) int {
 	for i, x := range b {

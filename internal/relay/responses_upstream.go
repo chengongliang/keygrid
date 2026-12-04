@@ -71,20 +71,37 @@ func NormalizeResponsesBaseURL(baseURL string) string {
 
 // replaceModelIfNeeded 直通请求体时仅在模型名发生映射时替换顶层 model 字段；
 // 未发生映射时零解析原样透传，保留客户端原始字节（含全部原生参数与扩展字段）。
+// 需要改写时用 RawMessage 承载其余字段：反序列化到 any 会把大整数变成 float64，
+// 静默丢失 seed / 时间戳等字段的精度。
 func replaceModelIfNeeded(raw []byte, reqModel, upModel string) []byte {
 	if reqModel == upModel || upModel == "" {
 		return raw
 	}
-	var m map[string]any
+	var m map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return raw
 	}
-	m["model"] = upModel
+	mv, err := json.Marshal(upModel)
+	if err != nil {
+		return raw
+	}
+	m["model"] = mv
 	out, err := json.Marshal(m)
 	if err != nil {
 		return raw
 	}
 	return out
+}
+
+// writeUpstreamJSON 原样回传上游 JSON 响应体（保留上游 content-type，缺省按 JSON）。
+func writeUpstreamJSON(w http.ResponseWriter, upResp *http.Response, body []byte) {
+	ct := upResp.Header.Get("Content-Type")
+	if ct == "" {
+		ct = "application/json; charset=utf-8"
+	}
+	w.Header().Set("Content-Type", ct)
+	w.WriteHeader(upResp.StatusCode)
+	_, _ = w.Write(body)
 }
 
 // BuildStandardResponsesRequest 把 pivot（OpenAI chat/completions 形状）转成标准
@@ -445,15 +462,8 @@ func (h *Handler) upstreamCallStandardResponses(
 
 	if entry == protoResponses {
 		// 格式一致：字节原样透传 + 提取 usage 记账
-		u := extractResponsesUsageFromJSON(respBytes)
-		respCT := upResp.Header.Get("Content-Type")
-		if respCT == "" {
-			respCT = "application/json; charset=utf-8"
-		}
-		w.Header().Set("Content-Type", respCT)
-		w.WriteHeader(upResp.StatusCode)
-		_, _ = w.Write(respBytes)
-		return upResp.StatusCode, u, nil
+		writeUpstreamJSON(w, upResp, respBytes)
+		return upResp.StatusCode, extractResponsesUsageFromJSON(respBytes), nil
 	}
 
 	agg, ok := ResponsesJSONToAgg(respBytes)

@@ -324,3 +324,59 @@ func TestResolveUserAgent_StandardResponsesAPIKey(t *testing.T) {
 		t.Fatalf("标准 api_key responses 渠道默认应透传客户端 UA，got %q", got)
 	}
 }
+
+func TestReplaceModelIfNeeded_PreservesRawValues(t *testing.T) {
+	// 大整数在 json.Unmarshal→any 下会变成 float64 丢精度；RawMessage 承载其余字段不应失真
+	raw := []byte(`{"model":"gpt-5","seed":1234567890123456789,"input":"hi"}`)
+	mapped := replaceModelIfNeeded(raw, "gpt-5", "gpt-5-2026-01")
+	if !strings.Contains(string(mapped), `"seed":1234567890123456789`) {
+		t.Fatalf("其余字段必须原值保留: %s", mapped)
+	}
+	if !strings.Contains(string(mapped), `"model":"gpt-5-2026-01"`) {
+		t.Fatalf("model 未替换: %s", mapped)
+	}
+}
+
+func TestChatUpstreamBody_NativeOpenAI(t *testing.T) {
+	body := []byte(`{"model":"gpt-5","messages":[{"role":"developer","content":"be brief"},{"role":"user","content":"hi"}]}`)
+
+	// 声明 openai 原生直通：developer 原样保留，model 映射才改写
+	native := &model.Provider{Kind: "api_key", Protocol: "responses", NativeProtocols: []string{"openai"}}
+	got := chatUpstreamBody(native, body, "gpt-5", "gpt-5")
+	if string(got) != string(body) {
+		t.Fatalf("原生直通应零改写: %s", got)
+	}
+
+	// 未声明：developer → system 兼容归一化
+	plain := &model.Provider{Kind: "api_key", Protocol: "responses"}
+	got = chatUpstreamBody(plain, body, "gpt-5", "gpt-5")
+	if strings.Contains(string(got), `"developer"`) || !strings.Contains(string(got), `"system"`) {
+		t.Fatalf("非原生渠道仍需 developer 归一化: %s", got)
+	}
+
+	// Qoder PAT：即使配置了 native_protocols 也不直通
+	qoder := &model.Provider{Kind: "api_key", OAuthProvider: "qoder", Protocol: "openai", NativeProtocols: []string{"openai"}}
+	if got = chatUpstreamBody(qoder, body, "gpt-5", "gpt-5"); strings.Contains(string(got), `"developer"`) {
+		t.Fatalf("Qoder 不应走直通: %s", got)
+	}
+}
+
+func TestStreamPassthrough_JSONWhenUpstreamIgnoresStream(t *testing.T) {
+	const rawResp = `{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":7,"output_tokens":3}}`
+	upResp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(rawResp)),
+	}
+	w := httptest.NewRecorder()
+	status, usage, err := streamPassthrough(w, upResp)
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("status=%d err=%v", status, err)
+	}
+	if w.Body.String() != rawResp || w.Header().Get("Content-Type") != "application/json" {
+		t.Fatalf("非 SSE 上行应按 JSON 原样回传: ct=%q body=%s", w.Header().Get("Content-Type"), w.Body.String())
+	}
+	if !usage.Found || usage.PromptTokens != 7 || usage.CompletionTokens != 3 {
+		t.Fatalf("usage = %+v", usage)
+	}
+}

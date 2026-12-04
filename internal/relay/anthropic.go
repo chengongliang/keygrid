@@ -761,12 +761,12 @@ func (h *Handler) upstreamCallAnthropic(
 	case clientStream:
 		return bridgeAnthropicSSEToEntry(w, upResp, entry, upModel)
 	case entry == protoAnthropic:
-		// 格式一致：字节透传
+		// 格式一致：字节透传（保留上游 content-type）
 		respBytes, err := io.ReadAll(upResp.Body)
 		if err != nil {
 			return upResp.StatusCode, UsageRecord{}, err
 		}
-		writeRawJSON(w, upResp.StatusCode, respBytes)
+		writeUpstreamJSON(w, upResp, respBytes)
 		u := UsageRecord{}
 		if agg, ok := anthropicJSONToAgg(respBytes, upModel); ok {
 			u = UsageRecord{PromptTokens: agg.PromptTokens, CompletionTokens: agg.CompletionTokens,
