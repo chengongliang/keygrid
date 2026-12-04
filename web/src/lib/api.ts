@@ -48,6 +48,8 @@ export interface Provider {
   kind: 'api_key' | 'oauth'
   protocol: string
   base_url: string
+  /** 额外原生直通协议（openai | responses | anthropic），命中时跳过跨协议转换 */
+  native_protocols?: string[]
   oauth_provider?: string
   model_map?: Record<string, string>
   /** 计费名映射（P1.5）：{请求名 → 计费标准名}；目标必须在价格表内 */

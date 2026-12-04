@@ -31,14 +31,15 @@ type ProviderHandler struct {
 }
 
 type createProviderReq struct {
-	Name          string            `json:"name"`
-	Remark        string            `json:"remark"`
-	Kind          string            `json:"kind"`     // api_key | oauth
-	Protocol      string            `json:"protocol"` // openai | anthropic | gemini
-	BaseURL       string            `json:"base_url"`
-	OAuthProvider string            `json:"oauth_provider"` // kind=oauth: kimi | openai | anthropic
-	APIKey        string            `json:"api_key"`        // kind=api_key 必填
-	ModelMap      map[string]string `json:"model_map"`
+	Name            string            `json:"name"`
+	Remark          string            `json:"remark"`
+	Kind            string            `json:"kind"`     // api_key | oauth
+	Protocol        string            `json:"protocol"` // openai | responses | anthropic | gemini
+	BaseURL         string            `json:"base_url"`
+	NativeProtocols []string          `json:"native_protocols"` // 额外原生直通协议：openai | responses | anthropic
+	OAuthProvider   string            `json:"oauth_provider"`   // kind=oauth: kimi | openai | anthropic
+	APIKey          string            `json:"api_key"`          // kind=api_key 必填
+	ModelMap        map[string]string `json:"model_map"`
 	// BillingMap 计费名映射：{请求名 → 计费标准名}，目标必须是价格表里存在的精确模型名
 	BillingMap map[string]string `json:"billing_map"`
 	Priority   int               `json:"priority"`
@@ -101,7 +102,7 @@ func (h *ProviderHandler) Meta(w http.ResponseWriter, _ *http.Request) {
 		masked = httpx.MaskProxyURL(proxyURL)
 	}
 	resp.Success(w, map[string]any{
-		"protocols":   []string{"openai", "anthropic", "gemini"},
+		"protocols":   []string{"openai", "responses", "anthropic", "gemini"},
 		"oauth_keys":  sortedOAuthKeys(),
 		"oauth_flows": oauthFlowMeta(),
 		"presets":     presetsForUI(),
@@ -249,21 +250,27 @@ func (h *ProviderHandler) Create(w http.ResponseWriter, r *http.Request) {
 		resp.BadRequest(w, err.Error())
 		return
 	}
+	nativeProtos, err := normalizeNativeProtocols(req.Kind, req.OAuthProvider, req.NativeProtocols)
+	if err != nil {
+		resp.BadRequest(w, err.Error())
+		return
+	}
 	p := &model.Provider{
-		UserID:        userID,
-		Name:          req.Name,
-		Remark:        req.Remark,
-		Kind:          req.Kind,
-		Protocol:      req.Protocol,
-		BaseURL:       req.BaseURL,
-		OAuthProvider: req.OAuthProvider,
-		ModelMap:      req.ModelMap,
-		BillingMap:    req.BillingMap,
-		Priority:      req.Priority,
-		UseProxy:      useProxy,
-		BreakerCheck:  req.BreakerCheck != nil && *req.BreakerCheck,
-		UAMode:        uaMode,
-		UserAgent:     uaValue,
+		UserID:          userID,
+		Name:            req.Name,
+		Remark:          req.Remark,
+		Kind:            req.Kind,
+		Protocol:        req.Protocol,
+		BaseURL:         req.BaseURL,
+		NativeProtocols: nativeProtos,
+		OAuthProvider:   req.OAuthProvider,
+		ModelMap:        req.ModelMap,
+		BillingMap:      req.BillingMap,
+		Priority:        req.Priority,
+		UseProxy:        useProxy,
+		BreakerCheck:    req.BreakerCheck != nil && *req.BreakerCheck,
+		UAMode:          uaMode,
+		UserAgent:       uaValue,
 		// oauth 渠道授权完成前不参与转发：创建时禁用，saveTokenSet 首次授权成功后自动启用
 		Enabled: req.Kind == "api_key",
 	}
@@ -359,15 +366,16 @@ func fillAuthorized(o *op.Op, p *model.Provider) {
 }
 
 type updateProviderReq struct {
-	Name       *string           `json:"name"`
-	Remark     *string           `json:"remark"`
-	BaseURL    *string           `json:"base_url"`
-	Protocol   *string           `json:"protocol"` // openai | anthropic | gemini
-	ModelMap   map[string]string `json:"model_map"`
-	BillingMap map[string]string `json:"billing_map"` // 计费名映射；非 nil 即整体替换
-	Priority   *int              `json:"priority"`
-	Enabled    *bool             `json:"enabled"`
-	UseProxy   *bool             `json:"use_proxy"`
+	Name            *string           `json:"name"`
+	Remark          *string           `json:"remark"`
+	BaseURL         *string           `json:"base_url"`
+	Protocol        *string           `json:"protocol"`         // openai | responses | anthropic | gemini
+	NativeProtocols *[]string         `json:"native_protocols"` // 额外原生直通协议；非 nil 即整体替换
+	ModelMap        map[string]string `json:"model_map"`
+	BillingMap      map[string]string `json:"billing_map"` // 计费名映射；非 nil 即整体替换
+	Priority        *int              `json:"priority"`
+	Enabled         *bool             `json:"enabled"`
+	UseProxy        *bool             `json:"use_proxy"`
 	// BreakerCheck 是否参与熔断检测（默认不熔断）
 	BreakerCheck *bool   `json:"breaker_check"`
 	UAMode       *string `json:"ua_mode"`
@@ -379,6 +387,35 @@ type updateProviderReq struct {
 func (h *ProviderHandler) proxyAvailable() bool {
 	v, err := h.Op.ProxyURL()
 	return err == nil && v != ""
+}
+
+// normalizeNativeProtocols 校验并规范化渠道的额外原生直通协议列表。
+// 仅普通 api_key 渠道（非 Qoder PAT）支持配置；允许取值 openai / responses / anthropic。
+func normalizeNativeProtocols(kind, oauthProvider string, raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if kind != "api_key" || oauthProvider != "" {
+		return nil, errors.New("native_protocols is only supported for standard api_key channels")
+	}
+	seen := make(map[string]bool, len(raw))
+	for _, item := range raw {
+		v := strings.ToLower(strings.TrimSpace(item))
+		switch v {
+		case "openai", "responses", "anthropic":
+			seen[v] = true
+		default:
+			return nil, fmt.Errorf("invalid native_protocol %q (allowed: openai, responses, anthropic)", item)
+		}
+	}
+	order := []string{"openai", "responses", "anthropic"}
+	out := make([]string, 0, len(seen))
+	for _, k := range order {
+		if seen[k] {
+			out = append(out, k)
+		}
+	}
+	return out, nil
 }
 
 // validateBillingMap 计费名映射校验（安全约束，不可妥协）：
@@ -474,6 +511,19 @@ func (h *ProviderHandler) Update(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	var normalizedNativeProtos []string
+	if req.NativeProtocols != nil {
+		cur, err := h.Op.GetProvider(userID, id)
+		if err != nil {
+			resp.NotFound(w, "provider not found")
+			return
+		}
+		normalizedNativeProtos, err = normalizeNativeProtocols(cur.Kind, cur.OAuthProvider, *req.NativeProtocols)
+		if err != nil {
+			resp.BadRequest(w, err.Error())
+			return
+		}
+	}
 	// UA 策略校验：必须在写库前完成（UpdateProvider 闭包里的 return 无法阻止
 	// 已经发生的部分字段更新）。custom 时必须带合法值（禁 CR/LF 防 header 注入）。
 	if req.UAMode != nil || req.UserAgent != nil {
@@ -517,6 +567,9 @@ func (h *ProviderHandler) Update(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.Protocol != nil {
 			p.Protocol = *req.Protocol
+		}
+		if req.NativeProtocols != nil {
+			p.NativeProtocols = normalizedNativeProtos
 		}
 		if req.ModelMap != nil {
 			p.ModelMap = req.ModelMap
@@ -565,6 +618,9 @@ func (h *ProviderHandler) Update(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Protocol != nil {
 		changes = append(changes, "protocol")
+	}
+	if req.NativeProtocols != nil {
+		changes = append(changes, "native_protocols")
 	}
 	if req.ModelMap != nil {
 		changes = append(changes, "model_map")

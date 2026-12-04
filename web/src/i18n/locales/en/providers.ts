@@ -19,6 +19,13 @@ const providers = {
   nameLabel: 'Display name *',
   remarkLabel: 'Remark (optional)',
   protocolLabel: 'Protocol',
+  nativeProtocolsLabel: 'Native passthrough protocols (optional)',
+  nativeProtocolsHint: 'The primary protocol always passes through without conversion. Check any additional endpoints natively supported by this upstream to forward matching requests directly.',
+  nativeProtoOpenai: 'Chat (/v1/chat/completions)',
+  nativeProtoResponses: 'Responses (/v1/responses)',
+  nativeProtoAnthropic: 'Messages (/v1/messages)',
+  nativeProtoPrimaryTag: 'Primary',
+  nativeBadge: 'Native {{protos}}',
   priorityLabel: 'Priority (higher first)',
   proxyAccess: 'Access via platform proxy',
   proxyAdminNote: 'Proxy address is configured by the admin',
@@ -80,6 +87,7 @@ const providers = {
   // ---- Wire protocol display names (card subtitle) ----
   protocol: {
     openai: 'OpenAI-compatible',
+    responses: 'OpenAI Responses',
     anthropic: 'Anthropic',
     gemini: 'Gemini',
   },

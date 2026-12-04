@@ -208,7 +208,7 @@ func pushStreamChat(w http.ResponseWriter, flusher http.Flusher, ctx context.Con
 		writeSSE(w, flusher, ev)
 	}
 
-	if relay.IsResponsesProvider(p) {
+	if relay.IsResponsesProvider(p) || relay.IsStandardResponsesProvider(p) {
 		agg, aggErr := relay.AggregateCodexStreamOnDelta(body, func(contentDelta, reasoningDelta string) {
 			sendDelta(contentDelta, reasoningDelta)
 		})

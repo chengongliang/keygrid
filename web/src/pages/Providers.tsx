@@ -9,7 +9,15 @@ import { resolveProviderPlatform } from '@/lib/providerIcons'
 
 // 兜底：meta 接口不可用时向导仍可用（纯手工填写）
 const FALLBACK_OAUTH = ['kimi', 'openai', 'xai', 'anthropic']
-const FALLBACK_PROTOCOLS = ['openai', 'anthropic', 'gemini']
+const FALLBACK_PROTOCOLS = ['openai', 'responses', 'anthropic', 'gemini']
+const NATIVE_PROTOCOL_OPTIONS = [
+  { key: 'openai', labelKey: 'providers.nativeProtoOpenai' },
+  { key: 'responses', labelKey: 'providers.nativeProtoResponses' },
+  { key: 'anthropic', labelKey: 'providers.nativeProtoAnthropic' },
+] as const
+
+const toggleNativeProto = (list: string[], proto: string): string[] =>
+  list.includes(proto) ? list.filter((x) => x !== proto) : [...list, proto]
 
 type WizardState = {
   step: 1 | 2 | 3
@@ -19,6 +27,7 @@ type WizardState = {
   remark: string
   nameTouched: boolean // 展示名是否被手动编辑过：未编辑时切换渠道自动跟随预设 key
   protocol: string
+  native_protocols: string[] // 额外原生直通协议（openai | responses | anthropic）
   base_url: string
   oauth_provider: string
   api_key: string
@@ -31,7 +40,7 @@ type WizardState = {
 }
 
 const emptyWizard: WizardState = {
-  step: 1, kind: 'api_key', presetKey: '', name: '', remark: '', nameTouched: false, protocol: 'openai', base_url: '',
+  step: 1, kind: 'api_key', presetKey: '', name: '', remark: '', nameTouched: false, protocol: 'openai', native_protocols: [], base_url: '',
   oauth_provider: '', api_key: '', model_map_text: '', priority: 0, use_proxy: false, breaker_check: false,
   ua_mode: '', user_agent: '',
 }
@@ -45,6 +54,7 @@ type EditForm = {
   name: string
   remark: string
   protocol: string
+  native_protocols: string[]
   base_url: string
   priority: number
   enabled: boolean
@@ -65,6 +75,7 @@ const toEditForm = (p: Provider): EditForm => ({
   name: p.name,
   remark: p.remark ?? '',
   protocol: p.protocol,
+  native_protocols: (p.native_protocols ?? []).filter((x) => x !== p.protocol),
   base_url: p.base_url,
   priority: p.priority,
   enabled: p.enabled,
@@ -129,6 +140,7 @@ const finishLabel = (reason: string): string => {
 // 线协议友好名映射（卡片副标题；未识别的协议原样显示）
 const PROTOCOL_LABELS: Record<string, string> = {
   openai: 'providers.protocol.openai',
+  responses: 'providers.protocol.responses',
   anthropic: 'providers.protocol.anthropic',
   gemini: 'providers.protocol.gemini',
 }
@@ -263,6 +275,7 @@ export default function Providers() {
       presetKey: key,
       kind: p.kind,
       protocol: p.protocol,
+      native_protocols: [],
       base_url: p.base_url,
       priority: p.default_priority || 0,
       // 展示名未手动编辑过则跟随预设（手动改过则尊重用户输入）
@@ -419,6 +432,7 @@ export default function Providers() {
       body.base_url = wiz.base_url
       body.api_key = wiz.api_key
       if (wiz.oauth_provider) body.oauth_provider = wiz.oauth_provider
+      else body.native_protocols = wiz.native_protocols.filter((x) => x !== wiz.protocol)
     } else {
       body.oauth_provider = wiz.oauth_provider
       if (wiz.base_url) body.base_url = wiz.base_url
@@ -457,6 +471,10 @@ export default function Providers() {
     // base_url 两种渠道都提交：OAuth 渠道（尤其 Codex）同样要求完整上游端点，
     // 放开编辑用于修正历史默认值造成的错误地址（后端会归一化，空值回退默认）
     body.base_url = editForm.base_url
+    // api_key（非 Qoder）始终提交 native_protocols（空数组 = 清空额外直通协议）
+    if (editForm.kind === 'api_key' && !editForm.oauth_provider) {
+      body.native_protocols = editForm.native_protocols.filter((x) => x !== editForm.protocol)
+    }
     // api_key 仅在填写时轮换凭据（后端约定：空/缺省 = 保留原凭据）
     if (editForm.kind === 'api_key' && editForm.api_key) body.api_key = editForm.api_key
     try {
@@ -750,6 +768,10 @@ export default function Providers() {
                     <div className="truncate font-medium" title={p.name}>{p.name}</div>
                     <div className="mt-0.5 text-xs text-muted">
                       {p.kind === 'oauth' ? `OAuth · ${p.oauth_provider}` : 'API Key'} · {protocolLabel(p.protocol)}
+                      {(() => {
+                        const extras = (p.native_protocols ?? []).filter((x) => x !== p.protocol)
+                        return extras.length > 0 ? ` · ${t('providers.nativeBadge', { protos: extras.join('/') })}` : ''
+                      })()}
                     </div>
                   </div>
                 </div>
@@ -885,7 +907,10 @@ export default function Providers() {
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="label">{t('providers.protocolLabel')}</label>
-                  <select className="input" value={wiz.protocol} onChange={(e) => setWiz({ ...wiz, protocol: e.target.value })}>
+                  <select className="input" value={wiz.protocol} onChange={(e) => {
+                    const next = e.target.value
+                    setWiz({ ...wiz, protocol: next, native_protocols: wiz.native_protocols.filter((x) => x !== next) })
+                  }}>
                     {protocols.map((p) => <option key={p}>{p}</option>)}
                   </select>
                 </div>
@@ -894,6 +919,31 @@ export default function Providers() {
                   <input className="input" type="number" value={wiz.priority} onChange={(e) => setWiz({ ...wiz, priority: Number(e.target.value) })} />
                 </div>
               </div>
+              {wiz.kind === 'api_key' && !wiz.oauth_provider && (
+                <div>
+                  <label className="label">{t('providers.nativeProtocolsLabel')}</label>
+                  <div className="flex flex-wrap gap-3">
+                    {NATIVE_PROTOCOL_OPTIONS.map((opt) => {
+                      const isPrimary = wiz.protocol === opt.key
+                      const checked = isPrimary || wiz.native_protocols.includes(opt.key)
+                      return (
+                        <label key={opt.key} className={`flex items-center gap-1.5 text-sm ${isPrimary ? 'text-muted' : ''}`}>
+                          <input
+                            type="checkbox"
+                            className="accent-violet-500"
+                            checked={checked}
+                            disabled={isPrimary}
+                            onChange={() => setWiz({ ...wiz, native_protocols: toggleNativeProto(wiz.native_protocols, opt.key) })}
+                          />
+                          <span>{t(opt.labelKey)}</span>
+                          {isPrimary && <span className="badge-zinc text-[11px]">{t('providers.nativeProtoPrimaryTag')}</span>}
+                        </label>
+                      )
+                    })}
+                  </div>
+                  <p className="mt-1 text-xs text-muted">{t('providers.nativeProtocolsHint')}</p>
+                </div>
+              )}
               {proxyConfigured && (
                 <label className="flex items-start gap-2 text-sm">
                   <input id="wiz-proxy" type="checkbox" className="mt-1 accent-violet-500" checked={wiz.use_proxy}
@@ -1281,7 +1331,10 @@ export default function Providers() {
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className="label">{t('providers.protocolLabel')}</label>
-                <select className="input" value={editForm.protocol} onChange={(e) => setEditForm({ ...editForm, protocol: e.target.value })}>
+                <select className="input" value={editForm.protocol} onChange={(e) => {
+                  const next = e.target.value
+                  setEditForm({ ...editForm, protocol: next, native_protocols: editForm.native_protocols.filter((x) => x !== next) })
+                }}>
                   {protocols.map((p) => <option key={p}>{p}</option>)}
                 </select>
               </div>
@@ -1290,6 +1343,31 @@ export default function Providers() {
                 <input className="input" type="number" value={editForm.priority} onChange={(e) => setEditForm({ ...editForm, priority: Number(e.target.value) })} />
               </div>
             </div>
+            {editForm.kind === 'api_key' && !editForm.oauth_provider && (
+              <div>
+                <label className="label">{t('providers.nativeProtocolsLabel')}</label>
+                <div className="flex flex-wrap gap-3">
+                  {NATIVE_PROTOCOL_OPTIONS.map((opt) => {
+                    const isPrimary = editForm.protocol === opt.key
+                    const checked = isPrimary || editForm.native_protocols.includes(opt.key)
+                    return (
+                      <label key={opt.key} className={`flex items-center gap-1.5 text-sm ${isPrimary ? 'text-muted' : ''}`}>
+                        <input
+                          type="checkbox"
+                          className="accent-violet-500"
+                          checked={checked}
+                          disabled={isPrimary}
+                          onChange={() => setEditForm({ ...editForm, native_protocols: toggleNativeProto(editForm.native_protocols, opt.key) })}
+                        />
+                        <span>{t(opt.labelKey)}</span>
+                        {isPrimary && <span className="badge-zinc text-[11px]">{t('providers.nativeProtoPrimaryTag')}</span>}
+                      </label>
+                    )
+                  })}
+                </div>
+                <p className="mt-1 text-xs text-muted">{t('providers.nativeProtocolsHint')}</p>
+              </div>
+            )}
             {/* 渠道已勾代理但平台配置被清空时仍展示，让用户能取消勾选自救 */}
             {(proxyConfigured || editForm.use_proxy) && (
               <label className="flex items-start gap-2 text-sm">

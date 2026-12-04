@@ -9,8 +9,11 @@ type Provider struct {
 	Name     string `json:"name"`
 	Remark   string `gorm:"type:text" json:"remark,omitempty"`
 	Kind     string `json:"kind"`     // api_key | oauth
-	Protocol string `json:"protocol"` // openai | anthropic | gemini
+	Protocol string `json:"protocol"` // openai | responses | anthropic | gemini
 	BaseURL  string `json:"base_url"`
+	// NativeProtocols 该渠道额外原生支持的直通协议列表（openai | responses | anthropic）。
+	// 仅普通 api_key 渠道生效：入口协议命中时跳过跨协议转换，按入口协议原样转发到上游对应端点。
+	NativeProtocols []string `gorm:"serializer:json;type:jsonb" json:"native_protocols,omitempty"`
 	// OAuthProvider 显式指定列名 oauth_provider：GORM 默认 NamingStrategy 会把驼峰缩写词
 	// OAuth 拆成 o_auth_provider，与手写 SQL（op.ListRefreshDueCredentials）不一致（SQLSTATE 42703）。
 	OAuthProvider string            `gorm:"column:oauth_provider" json:"oauth_provider,omitempty"` // kind=oauth: kimi | openai | ...

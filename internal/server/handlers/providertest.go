@@ -146,7 +146,8 @@ func probeUpstream(ctx context.Context, client *http.Client, p *model.Provider, 
 	}
 	var target string
 	var payload []byte
-	if relay.IsResponsesProvider(p) {
+	switch {
+	case relay.IsResponsesProvider(p):
 		if relay.IsXAIProvider(p) {
 			payload, _ = json.Marshal(map[string]any{
 				"model": model,
@@ -167,7 +168,21 @@ func probeUpstream(ctx context.Context, client *http.Client, p *model.Provider, 
 			})
 			target = relay.NormalizeCodexBaseURL(p.BaseURL)
 		}
-	} else {
+	case relay.IsStandardResponsesProvider(p):
+		target = relay.NormalizeResponsesBaseURL(p.BaseURL)
+		payload, _ = json.Marshal(map[string]any{
+			"model":             model,
+			"input":             "ping",
+			"max_output_tokens": 16,
+		})
+	case p.Protocol == "anthropic":
+		target = relay.NormalizeAnthropicBaseURL(p.BaseURL)
+		payload, _ = json.Marshal(map[string]any{
+			"model":      model,
+			"max_tokens": 1,
+			"messages":   []map[string]string{{"role": "user", "content": "ping"}},
+		})
+	default:
 		target = strings.TrimRight(p.BaseURL, "/") + "/v1/chat/completions"
 		payload, _ = json.Marshal(map[string]any{
 			"model":      model,
@@ -182,12 +197,15 @@ func probeUpstream(ctx context.Context, client *http.Client, p *model.Provider, 
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+secret)
-	if relay.IsXAIProvider(p) {
+	switch {
+	case relay.IsXAIProvider(p):
 		for k, vs := range relay.XAIUpstreamHeaders(secret, target, "", relay.XAIVersionUA(p)) {
 			req.Header.Set(k, vs[0])
 		}
-	} else if relay.IsCodexProvider(p) {
+	case relay.IsCodexProvider(p):
 		req.Header = relay.CodexUpstreamHeaders(secret, extra["chatgptAccountId"], "")
+	case p.Protocol == "anthropic":
+		req.Header = relay.AnthropicUpstreamHeaders(p, secret)
 	}
 
 	start := time.Now()

@@ -41,8 +41,9 @@ func ResolveUserAgent(p *model.Provider, proto string, clientUA string) string {
 			return clientUA
 		}
 	}
-	// 默认策略：Codex 渠道保持调用点的固定 UA（返回空 = 不改写）
-	if proto == protoResponses {
+	// 默认策略：Codex / xAI OAuth 渠道保持调用点的固定 UA（返回空 = 不改写）；
+	// 标准 api_key Responses 渠道照常透传客户端 UA。
+	if proto == protoResponses && (p == nil || p.Kind != "api_key") {
 		return ""
 	}
 	return clientUA

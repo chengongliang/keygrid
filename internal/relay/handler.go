@@ -48,13 +48,13 @@ type Handler struct {
 }
 
 // relayRequest 入口解析结果：model 用于路由/记账，pivot 是渠道无关的中间请求体。
-// Raw 保留原始请求体（仅 responses 入口填充）：Codex 渠道同为 Responses 形状，
-// 走直转避免 pivot 双重有损转换（丢 local_shell 工具 / reasoning item）。
+// Raw 保留原始请求体（responses / anthropic 入口填充）：当目标渠道原生支持同协议时，
+// 走直通避免经 pivot 双重有损转换（如丢 thinking.signature / cache_control / local_shell / reasoning item）。
 type relayRequest struct {
 	Model  string
 	Stream bool
 	Pivot  []byte // openai chat/completions 形状
-	Raw    []byte // 原始入口请求体（responses 入口专用，其余入口为 nil）
+	Raw    []byte // 原始入口请求体（responses / anthropic 入口用于同协议直通）
 }
 
 type chatRequest struct {
@@ -140,7 +140,7 @@ func (h *Handler) relayEntry(w http.ResponseWriter, r *http.Request, entry strin
 			gatewayError(w, entry, http.StatusBadRequest, perr.Error())
 			return
 		}
-		req = relayRequest{Model: modelName, Stream: stream, Pivot: pivot}
+		req = relayRequest{Model: modelName, Stream: stream, Pivot: pivot, Raw: body}
 	case protoResponses:
 		pivot, modelName, stream, perr := responsesToPivotRequest(body)
 		if perr != nil {
@@ -282,23 +282,26 @@ func (h *Handler) relayCore(w http.ResponseWriter, r *http.Request, entry string
 			continue
 		}
 
-		proto := channelProto(cand.provider)
+		proto := resolveChannelProto(cand.provider, entry)
 		var upstreamBody []byte
 		var target string
 		switch proto {
 		case protoResponses:
-			// Codex 与 xAI 都使用 Responses 上游，但请求归一化、会话头和
-			// endpoint 规则不同，分别处理。
+			// Responses 上游分三类：
+			//   1. xAI Grok OAuth（专用 endpoint、会话头与字段规则）
+			//   2. OpenAI Codex OAuth（ChatGPT backend，强制 stream + store:false）
+			//   3. 标准 API Key Responses（/v1/responses）：同入口零转换直通，跨入口转为标准 Responses
 			src := req.Raw
-			if IsXAIProvider(cand.provider) {
-				if len(src) > 0 {
+			switch {
+			case IsXAIProvider(cand.provider):
+				if entry == protoResponses && len(src) > 0 {
 					upstreamBody, err = BuildXAIRequestFromResponses(src, cand.upModel)
 				} else {
 					upstreamBody, err = BuildXAIRequest(req.Pivot, cand.upModel)
 				}
 				if err == nil {
 					sessionSource := src
-					if len(sessionSource) == 0 {
+					if entry != protoResponses || len(sessionSource) == 0 {
 						sessionSource = req.Pivot
 					}
 					sessionID := resolveXAISession(r, sessionSource, userID, apiKeyID, cand.provider.ID, cand.upModel)
@@ -307,24 +310,32 @@ func (h *Handler) relayCore(w http.ResponseWriter, r *http.Request, entry string
 					}
 				}
 				target = NormalizeXAIBaseURL(cand.provider.BaseURL)
-			} else {
+			case IsCodexProvider(cand.provider):
 				// Codex 渠道：base_url 即 Responses endpoint。原始 responses 请求直转
-				// （完整保留 local_shell 等工具与 reasoning item）；无原始体（旧调用方）
-				// 时回退 pivot 双转。
-				if len(src) > 0 {
+				// （完整保留 local_shell 等工具与 reasoning item）；其余入口走 pivot 转。
+				if entry == protoResponses && len(src) > 0 {
 					upstreamBody, err = BuildCodexRequestFromResponses(src, cand.upModel)
 				} else {
 					upstreamBody, err = BuildCodexRequest(req.Pivot, cand.upModel)
 				}
 				if err == nil {
 					sessionSource := src
-					if len(sessionSource) == 0 {
+					if entry != protoResponses || len(sessionSource) == 0 {
 						sessionSource = req.Pivot
 					}
 					sessionID := resolveCodexSession(r, sessionSource, userID, apiKeyID, cand.provider.ID)
 					upstreamBody, err = injectCodexSession(upstreamBody, sessionID)
 				}
 				target = NormalizeCodexBaseURL(cand.provider.BaseURL)
+			default:
+				// 标准 API Key Responses 渠道：入口也是 /v1/responses 时零转换直通
+				// （仅按 model_map 替换 model）；其余入口由 pivot 转为标准 Responses 请求。
+				if entry == protoResponses && len(src) > 0 {
+					upstreamBody = replaceModelIfNeeded(src, req.Model, cand.upModel)
+				} else {
+					upstreamBody, err = BuildStandardResponsesRequest(req.Pivot, cand.upModel)
+				}
+				target = NormalizeResponsesBaseURL(cand.provider.BaseURL)
 			}
 			if err != nil {
 				breakerFail(cand.provider)
@@ -333,12 +344,18 @@ func (h *Handler) relayCore(w http.ResponseWriter, r *http.Request, entry string
 				continue
 			}
 		case protoAnthropic:
-			upstreamBody, err = pivotToAnthropicRequest(req.Pivot, cand.upModel)
-			if err != nil {
-				breakerFail(cand.provider)
-				lastErrMsg = "anthropic transform failed for " + cand.provider.Name + ": " + err.Error()
-				h.noteFailure(userID, apiKeyID, cand.provider.ID, req.Model, errKindTransform, 0, lastErrMsg, start)
-				continue
+			// 入口同为 /v1/messages 时零转换直通（保留 thinking.signature / cache_control /
+			// server tools 等原生字段），仅在 model_map 生效时替换顶层 model。
+			if entry == protoAnthropic && len(req.Raw) > 0 {
+				upstreamBody = replaceModelIfNeeded(req.Raw, req.Model, cand.upModel)
+			} else {
+				upstreamBody, err = pivotToAnthropicRequest(req.Pivot, cand.upModel)
+				if err != nil {
+					breakerFail(cand.provider)
+					lastErrMsg = "anthropic transform failed for " + cand.provider.Name + ": " + err.Error()
+					h.noteFailure(userID, apiKeyID, cand.provider.ID, req.Model, errKindTransform, 0, lastErrMsg, start)
+					continue
+				}
 			}
 			target = upstreamTargetAnthropic(cand.provider.BaseURL)
 		default:
@@ -355,7 +372,7 @@ func (h *Handler) relayCore(w http.ResponseWriter, r *http.Request, entry string
 			continue
 		}
 
-		// 上游 UA：默认透传客户端（Codex 渠道保持固定值），渠道可自定义/强制透传
+		// 上游 UA：默认透传客户端（Codex/xAI OAuth 渠道保持固定值），渠道可自定义/强制透传
 		ua := ResolveUserAgent(cand.provider, proto, clientUA)
 
 		var status int
@@ -369,16 +386,20 @@ func (h *Handler) relayCore(w http.ResponseWriter, r *http.Request, entry string
 		}
 		switch proto {
 		case protoResponses:
-			if IsXAIProvider(cand.provider) {
+			switch {
+			case IsXAIProvider(cand.provider):
 				status, usage, callErr = h.upstreamCallXAI(r.Context(), client, target, apiKey,
 					upstreamBody, req.Stream, entry, w, ua, XAIVersionUA(cand.provider))
-			} else {
+			case IsCodexProvider(cand.provider):
 				status, usage, callErr = h.upstreamCallCodex(r.Context(), client, target, apiKey,
 					tokenExtra["chatgptAccountId"], upstreamBody, req.Stream, entry, w, cand.provider, ua)
+			default:
+				status, usage, callErr = h.upstreamCallStandardResponses(r.Context(), client, target, apiKey,
+					upstreamBody, req.Stream, entry, w, ua)
 			}
 		case protoAnthropic:
 			status, usage, callErr = h.upstreamCallAnthropic(r.Context(), client, target, cand.provider,
-				apiKey, upstreamBody, req.Stream, entry, responseWriter, ua)
+				apiKey, upstreamBody, req.Stream, entry, responseWriter, ua, r.Header)
 		default:
 			if IsQoderProvider(cand.provider) {
 				status, usage, callErr = h.upstreamCallQoder(r.Context(), client, apiKey, tokenExtra,

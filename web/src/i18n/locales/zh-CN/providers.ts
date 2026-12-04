@@ -19,6 +19,13 @@ const providers = {
   nameLabel: '展示名 *',
   remarkLabel: '备注（可选）',
   protocolLabel: '协议',
+  nativeProtocolsLabel: '原生直通协议（可选）',
+  nativeProtocolsHint: '主协议已默认零转换直通；若同一上游还原生支持其他端点，勾选后对应入口请求将直接转发，不做协议转换。',
+  nativeProtoOpenai: 'Chat (/v1/chat/completions)',
+  nativeProtoResponses: 'Responses (/v1/responses)',
+  nativeProtoAnthropic: 'Messages (/v1/messages)',
+  nativeProtoPrimaryTag: '主协议',
+  nativeBadge: '直通 {{protos}}',
   priorityLabel: '优先级（大者优先）',
   proxyAccess: '通过平台代理访问',
   proxyAdminNote: '代理地址由管理员统一配置',
@@ -80,6 +87,7 @@ const providers = {
   // ---- 线协议友好名（卡片副标题）----
   protocol: {
     openai: 'OpenAI 兼容',
+    responses: 'OpenAI Responses',
     anthropic: 'Anthropic 协议',
     gemini: 'Gemini 协议',
   },

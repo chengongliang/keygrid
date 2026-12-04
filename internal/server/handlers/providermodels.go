@@ -447,7 +447,8 @@ func buildUpstreamChatProbeReq(ctx context.Context, p *model.Provider, secret, a
 
 	var target string
 	var payload []byte
-	if relay.IsResponsesProvider(p) {
+	switch {
+	case relay.IsResponsesProvider(p):
 		var converted []byte
 		var err error
 		if relay.IsXAIProvider(p) {
@@ -464,7 +465,25 @@ func buildUpstreamChatProbeReq(ctx context.Context, p *model.Provider, secret, a
 			target = relay.NormalizeCodexBaseURL(p.BaseURL)
 		}
 		payload = converted
-	} else {
+	case relay.IsStandardResponsesProvider(p):
+		// OpenAI 官方 Responses API 要求 max_output_tokens >= 16，测活默认 1 时提升为 16
+		probeMax := maxTokens
+		if probeMax > 0 && probeMax < 16 {
+			probeMax = 16
+		}
+		stdChat, _ := json.Marshal(map[string]any{
+			"model":      model,
+			"max_tokens": probeMax,
+			"messages":   []map[string]string{{"role": "user", "content": prompt}},
+			"stream":     stream,
+		})
+		converted, err := relay.BuildStandardResponsesRequest(stdChat, model)
+		if err != nil {
+			return nil, err
+		}
+		target = relay.NormalizeResponsesBaseURL(p.BaseURL)
+		payload = converted
+	default:
 		target = strings.TrimRight(p.BaseURL, "/") + "/v1/chat/completions"
 		payload = chatPayload
 	}
@@ -508,11 +527,35 @@ func probeUpstreamChat(ctx context.Context, client *http.Client, p *model.Provid
 			Err: truncateBody(string(buf), 256)}
 	}
 
-	if relay.IsResponsesProvider(p) {
-		agg, aggErr := relay.AggregateCodexStream(respUp.Body)
+	if relay.IsResponsesProvider(p) || relay.IsStandardResponsesProvider(p) {
+		ct := strings.ToLower(respUp.Header.Get("Content-Type"))
+		if relay.IsResponsesProvider(p) || stream || strings.Contains(ct, "text/event-stream") {
+			agg, aggErr := relay.AggregateCodexStream(respUp.Body)
+			latency := time.Since(start).Milliseconds()
+			if aggErr != nil && agg.Content == "" {
+				return chatProbe{Status: respUp.StatusCode, LatencyMs: latency, Err: aggErr.Error()}
+			}
+			pr := chatProbe{Status: respUp.StatusCode, LatencyMs: latency,
+				Content: agg.Content, Reasoning: agg.Reasoning,
+				FinishReason: agg.FinishReason,
+				PromptTokens: agg.PromptTokens, CompletionTokens: agg.CompletionTokens}
+			if pr.FinishReason == "" {
+				pr.FinishReason = "stop"
+			}
+			if agg.ErrMsg != "" {
+				pr.Err = agg.ErrMsg
+			}
+			pr.FirstTokenMs = latency
+			return pr
+		}
+		buf, err := io.ReadAll(io.LimitReader(respUp.Body, 4<<20))
 		latency := time.Since(start).Milliseconds()
-		if aggErr != nil && agg.Content == "" {
-			return chatProbe{Status: respUp.StatusCode, LatencyMs: latency, Err: aggErr.Error()}
+		if err != nil {
+			return chatProbe{Status: respUp.StatusCode, LatencyMs: latency, Err: "read body: " + err.Error()}
+		}
+		agg, ok := relay.ResponsesJSONToAgg(buf)
+		if !ok {
+			return chatProbe{Status: respUp.StatusCode, LatencyMs: latency, Err: "parse responses body failed"}
 		}
 		pr := chatProbe{Status: respUp.StatusCode, LatencyMs: latency,
 			Content: agg.Content, Reasoning: agg.Reasoning,
@@ -524,7 +567,6 @@ func probeUpstreamChat(ctx context.Context, client *http.Client, p *model.Provid
 		if agg.ErrMsg != "" {
 			pr.Err = agg.ErrMsg
 		}
-		pr.FirstTokenMs = latency
 		return pr
 	}
 
@@ -662,9 +704,20 @@ func truncateBody(s string, n int) string {
 }
 
 // fetchUpstreamModels GET {base_url}/v1/models，响应体上限 256KB。
+// 兼容已带 /v1 或完整端点尾段（/responses、/messages、/chat/completions）的 base_url。
 // client 由调用方按渠道代理开关构建（probeClient）。
 func fetchUpstreamModels(ctx context.Context, client *http.Client, baseURL, secret string) (int, string) {
-	target := strings.TrimRight(baseURL, "/") + "/v1/models"
+	t := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	for _, suffix := range []string{"/chat/completions", "/responses", "/messages"} {
+		if strings.HasSuffix(t, suffix) {
+			t = strings.TrimSuffix(t, suffix)
+			break
+		}
+	}
+	target := t + "/v1/models"
+	if strings.HasSuffix(t, "/v1") {
+		target = t + "/models"
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return 0, err.Error()

@@ -37,15 +37,41 @@ import (
 
 const anthropicVersion = "2023-06-01"
 
-// channelProto 渠道上游协议：responses（Codex/Grok）/ anthropic / openai（默认）。
+// channelProto 渠道默认主上游协议：responses（Codex/Grok OAuth 或 protocol=responses）/ anthropic / openai（默认）。
 func channelProto(p *model.Provider) string {
 	if IsResponsesProvider(p) {
 		return protoResponses
 	}
-	if p != nil && p.Protocol == "anthropic" {
+	if p != nil && p.Protocol == protoResponses {
+		return protoResponses
+	}
+	if p != nil && p.Protocol == protoAnthropic {
 		return protoAnthropic
 	}
 	return protoOpenAI
+}
+
+// resolveChannelProto 解析本次请求在该渠道上应使用的上游协议。
+// 标准 api_key 渠道（非 Qoder）若额外声明了入口协议为原生直通协议（NativeProtocols），
+// 则直接采用入口协议发往对应上游端点，跳过跨协议转换；否则使用渠道默认主协议。
+func resolveChannelProto(p *model.Provider, entry string) string {
+	if p != nil && p.Kind == "api_key" && !IsQoderProvider(p) && supportsNativeProto(p, entry) {
+		return entry
+	}
+	return channelProto(p)
+}
+
+// supportsNativeProto 判断渠道是否在 NativeProtocols 中声明了指定协议。
+func supportsNativeProto(p *model.Provider, proto string) bool {
+	if p == nil || proto == "" {
+		return false
+	}
+	for _, np := range p.NativeProtocols {
+		if np == proto {
+			return true
+		}
+	}
+	return false
 }
 
 // ---- stop_reason ↔ finish_reason ----
@@ -598,9 +624,54 @@ func pivotImageToAnthropic(imageURL any) map[string]any {
 	return map[string]any{"type": "image", "source": map[string]any{"type": "url", "url": u}}
 }
 
+// NormalizeAnthropicBaseURL 将渠道 base_url 归一化为完整 Anthropic /v1/messages endpoint：
+//   - 已以 /messages 结尾 → 原样返回
+//   - 路径末段为版本段 /vN（如 .../v1）→ 拼 /messages（避免出现 /v1/v1/messages）
+//   - 其他（如 https://api.anthropic.com 或 https://api.kimi.com/coding）→ 拼 /v1/messages
+func NormalizeAnthropicBaseURL(baseURL string) string {
+	t := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if t == "" {
+		return ""
+	}
+	if strings.HasSuffix(t, "/messages") {
+		return t
+	}
+	if hasVersionPathSuffix(t) {
+		return t + "/messages"
+	}
+	return t + "/v1/messages"
+}
+
 // upstreamTargetAnthropic 构建上游 anthropic /v1/messages URL。
 func upstreamTargetAnthropic(baseURL string) string {
-	return strings.TrimRight(baseURL, "/") + "/v1/messages"
+	return NormalizeAnthropicBaseURL(baseURL)
+}
+
+// mergeAnthropicBeta 合并逗号分隔的 anthropic-beta 标记（去重保序，忽略含 CR/LF 的脏值）。
+func mergeAnthropicBeta(base, extra string) string {
+	extra = sanitizeUAValue(extra)
+	if extra == "" {
+		return base
+	}
+	if base == "" {
+		return extra
+	}
+	seen := make(map[string]bool)
+	out := make([]string, 0, 4)
+	for _, part := range append(strings.Split(base, ","), strings.Split(extra, ",")...) {
+		item := strings.TrimSpace(part)
+		if item == "" || seen[item] {
+			continue
+		}
+		seen[item] = true
+		out = append(out, item)
+	}
+	return strings.Join(out, ",")
+}
+
+// AnthropicUpstreamHeaders 导出 anthropic 上游请求头构建（供探活/测连复用）。
+func AnthropicUpstreamHeaders(p *model.Provider, secret string) http.Header {
+	return anthropicUpstreamHeaders(p, secret)
 }
 
 // anthropicUpstreamHeaders anthropic 上游请求头。鉴权规则：
@@ -628,6 +699,8 @@ func anthropicUpstreamHeaders(p *model.Provider, secret string) http.Header {
 // upstreamCallAnthropic 执行一次 anthropic 协议上游调用：
 //   - 客户端流式：入口 messages 透传原始 SSE；入口 chat/responses 走桥转换；
 //   - 客户端非流式：入口 messages 字节透传；入口 chat/responses 解析后回转。
+//
+// 可选传入 clientHeaders（仅透传安全的 anthropic-beta / anthropic-version 头）。
 func (h *Handler) upstreamCallAnthropic(
 	ctx context.Context,
 	client *http.Client,
@@ -639,12 +712,25 @@ func (h *Handler) upstreamCallAnthropic(
 	entry string,
 	w http.ResponseWriter,
 	ua string,
+	clientHeaders ...http.Header,
 ) (int, UsageRecord, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, strings.NewReader(string(body)))
 	if err != nil {
 		return 0, UsageRecord{}, err
 	}
-	for k, vs := range anthropicUpstreamHeaders(p, secret) {
+	headers := anthropicUpstreamHeaders(p, secret)
+	if len(clientHeaders) > 0 && clientHeaders[0] != nil {
+		ch := clientHeaders[0]
+		if ver := sanitizeUAValue(ch.Get("anthropic-version")); ver != "" {
+			headers.Set("anthropic-version", ver)
+		}
+		if beta := strings.Join(ch.Values("anthropic-beta"), ","); beta != "" {
+			if merged := mergeAnthropicBeta(headers.Get("anthropic-beta"), beta); merged != "" {
+				headers.Set("anthropic-beta", merged)
+			}
+		}
+	}
+	for k, vs := range headers {
 		for _, v := range vs {
 			req.Header.Add(k, v)
 		}
