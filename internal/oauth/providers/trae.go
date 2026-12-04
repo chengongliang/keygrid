@@ -210,6 +210,7 @@ func (Trae) BeginAuth(ctx context.Context, cb oauth.Callbacks, state string) (*o
 		"device_id":      devCtx["device_id"],
 	}
 	return &oauth.BeginResult{
+		AuthorizeURL:        verifyURL,
 		VerificationURI:     verifyURL,
 		VerificationURIComp: verifyURL,
 	}, temp, nil

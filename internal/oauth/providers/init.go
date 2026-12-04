@@ -13,5 +13,6 @@ func init() {
 	oauth.Register(Qoder{})
 	oauth.Register(QoderCN{})
 	oauth.Register(Trae{})
+	oauth.Register(TraeCN{})
 	oauth.Register(CodeBuddyCN{})
 }

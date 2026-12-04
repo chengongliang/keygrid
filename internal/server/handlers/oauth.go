@@ -190,13 +190,19 @@ func (h *OAuthHandler) Poll(w http.ResponseWriter, r *http.Request) {
 	resp.Success(w, map[string]string{"status": "ok"})
 }
 
-// Callback pkce 浏览器回调：?code=...&state=...（claude 是 code#state 合并传回）。
-// 只落 code 到 state.Temp，随即 302 回前端页面；真正换 token 由前端下次 poll 触发。
+// Callback pkce/auth_code 浏览器回调：标准 ?code=...&state=...（claude 是 code#state），
+// 也兼容 Trae 等带 state 但携带 refreshToken / userJwt / authCodeInfo 的回调。
+// 只落回调数据到 state.Temp，随即 302 回前端页面；真正换 token 由前端下次 poll 触发。
 func (h *OAuthHandler) Callback(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	stateID := q.Get("state")
+	if stateID == "" {
+		stateID = q.Get("login_trace_id")
+	}
 	code := q.Get("code")
-	if stateID == "" || code == "" {
+	hasRawPayload := q.Get("refreshToken") != "" || q.Get("refresh_token") != "" ||
+		q.Get("userJwt") != "" || q.Get("authCodeInfo") != ""
+	if stateID == "" || (code == "" && !hasRawPayload) {
 		// OAuth error 回调：error=access_denied 等
 		resp.BadRequest(w, "missing code/state")
 		return
@@ -209,8 +215,16 @@ func (h *OAuthHandler) Callback(w http.ResponseWriter, r *http.Request) {
 	// 归属校验：回调可能被他人携带，但 state 只能由本人 start 生成
 	_ = st.UserID
 
+	if st.Temp == nil {
+		st.Temp = map[string]string{}
+	}
 	// claude: code#state 语义由适配器处理，这里透传原始 code
-	st.Temp["code"] = code
+	if code != "" {
+		st.Temp["code"] = code
+	}
+	if r.URL.RawQuery != "" {
+		st.Temp[oauth.CallbackParamRaw] = r.URL.RawQuery
+	}
 	if v := q.Get("scope"); v != "" {
 		st.Temp["scope"] = v
 	}
@@ -222,10 +236,10 @@ func (h *OAuthHandler) Callback(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/oauth/done?state="+stateID, http.StatusFound)
 }
 
-// Complete 粘贴回调 URL 完成 pkce 授权（OpenAI Codex：redirect_uri 是用户本机
-// localhost:1455，平台域名收不到回调，用户把浏览器最终地址栏的完整 URL 粘贴回来）。
+// Complete 粘贴回调 URL 完成授权（OpenAI Codex / Trae / Trae CN：回调落在用户本机
+// localhost/127.0.0.1，平台域名收不到回调，用户把浏览器最终地址栏的完整 URL 或令牌粘贴回来）。
 // Body: {"redirect_url": "http://localhost:1455/auth/callback?code=...&state=..."}
-// 语义与 Callback 一致：code 落 state.Temp → adapter.Resolve 换 token → 凭据落库。
+// 语义与 Callback 一致：回调参数落 state.Temp → adapter.Resolve 换 token → 凭据落库。
 func (h *OAuthHandler) Complete(w http.ResponseWriter, r *http.Request) {
 	userID := middleware.UserID(r.Context())
 	providerID, ok := parseID(w, r)
@@ -248,40 +262,85 @@ func (h *OAuthHandler) Complete(w http.ResponseWriter, r *http.Request) {
 		resp.BadRequest(w, "redirect_url required")
 		return
 	}
-	u, err := url.Parse(strings.TrimSpace(req.RedirectURL))
-	if err != nil {
-		resp.BadRequest(w, "invalid redirect_url")
-		return
-	}
-	q := u.Query()
-	stateID, code := q.Get("state"), q.Get("code")
-	// 上游把错误带回回调（error=access_denied 等）时直接报给用户
-	if code == "" && q.Get("error") != "" {
-		resp.BadRequest(w, "oauth error: "+q.Get("error")+" "+q.Get("error_description"))
-		return
-	}
-	if stateID == "" || code == "" {
-		resp.BadRequest(w, "pasted url must contain code & state query params")
-		return
-	}
-	st, err := h.Op.GetOAuthState(stateID)
-	if err != nil {
-		resp.BadRequest(w, "invalid or expired state; 请重新发起授权")
-		return
-	}
-	if st.UserID != userID || st.ProviderKey != p.OAuthProvider {
-		resp.BadRequest(w, "state does not belong to this provider")
-		return
+	rawInput := strings.TrimSpace(req.RedirectURL)
+
+	var st *model.OAuthState
+	if p.OAuthProvider == "trae" || p.OAuthProvider == "trae-cn" {
+		// Trae / Trae CN 回调通常不回传 state/code，而是直接带 userJwt/userInfo、refreshToken
+		// 或 authCodeInfo；也允许直接粘贴 Cloud-IDE-JWT 令牌。
+		var stateID string
+		rawPayload := rawInput
+		if u, perr := url.Parse(rawInput); perr == nil && (u.Scheme == "http" || u.Scheme == "https") {
+			q := u.Query()
+			if q.Get("error") != "" && q.Get("userJwt") == "" && q.Get("refreshToken") == "" && q.Get("code") == "" {
+				resp.BadRequest(w, "oauth error: "+q.Get("error")+" "+q.Get("error_description"))
+				return
+			}
+			stateID = q.Get("state")
+			if stateID == "" {
+				stateID = q.Get("login_trace_id")
+			}
+			if u.RawQuery != "" {
+				rawPayload = u.RawQuery
+			}
+		}
+		if stateID != "" {
+			if loaded, lerr := h.Op.GetOAuthState(stateID); lerr == nil && loaded.UserID == userID && loaded.ProviderKey == p.OAuthProvider {
+				st = loaded
+			}
+		}
+		if st == nil {
+			loaded, lerr := h.Op.GetLatestOAuthStateForProvider(userID, p.ID)
+			if lerr != nil {
+				resp.BadRequest(w, "invalid or expired state; 请重新发起授权")
+				return
+			}
+			st = loaded
+		}
+		if st.Temp == nil {
+			st.Temp = map[string]string{}
+		}
+		st.Temp[oauth.CallbackParamRaw] = rawPayload
+	} else {
+		u, err := url.Parse(rawInput)
+		if err != nil {
+			resp.BadRequest(w, "invalid redirect_url")
+			return
+		}
+		q := u.Query()
+		stateID, code := q.Get("state"), q.Get("code")
+		// 上游把错误带回回调（error=access_denied 等）时直接报给用户
+		if code == "" && q.Get("error") != "" {
+			resp.BadRequest(w, "oauth error: "+q.Get("error")+" "+q.Get("error_description"))
+			return
+		}
+		if stateID == "" || code == "" {
+			resp.BadRequest(w, "pasted url must contain code & state query params")
+			return
+		}
+		loaded, err := h.Op.GetOAuthState(stateID)
+		if err != nil {
+			resp.BadRequest(w, "invalid or expired state; 请重新发起授权")
+			return
+		}
+		if loaded.UserID != userID || loaded.ProviderKey != p.OAuthProvider {
+			resp.BadRequest(w, "state does not belong to this provider")
+			return
+		}
+		st = loaded
+		if st.Temp == nil {
+			st.Temp = map[string]string{}
+		}
+		st.Temp["code"] = code
+		if v := q.Get("scope"); v != "" {
+			st.Temp["scope"] = v
+		}
 	}
 
 	adapter, ok := oauth.Lookup(st.ProviderKey)
 	if !ok {
 		resp.BadRequest(w, "unknown oauth provider: "+st.ProviderKey)
 		return
-	}
-	st.Temp["code"] = code
-	if v := q.Get("scope"); v != "" {
-		st.Temp["scope"] = v
 	}
 	if err := h.Op.UpdateOAuthStateTemp(st); err != nil {
 		resp.Internal(w, "save callback failed")

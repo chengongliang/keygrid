@@ -16,7 +16,7 @@
 | kimi.png | `kimi` | Kimi（Moonshot）OAuth |
 | iflow.png | `iflow` | 心流 iFlow OAuth |
 | qoder.png | `qoder` | Qoder OAuth |
-| trae.png | `trae` | Trae OAuth |
+| trae.png | `trae` / `trae-cn` | Trae / Trae CN OAuth（`trae-cn` 别名 → trae.png） |
 | codebuddy-cn.png | `codebuddy-cn` | 腾讯 CodeBuddy OAuth |
 | glm.png | `glm` | 智谱 GLM |
 | deepseek.png | `deepseek` | DeepSeek |

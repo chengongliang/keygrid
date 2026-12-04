@@ -1045,7 +1045,7 @@ export default function Providers() {
                     className="input font-mono text-xs"
                     value={pasteUrl}
                     onChange={(e) => setPasteUrl(e.target.value)}
-                    placeholder={`${oauthFlow.begin.redirect_uri}?code=…&state=…`}
+                    placeholder={`${oauthFlow.begin.redirect_uri}?…`}
                   />
                   <button
                     className="btn-primary w-full"

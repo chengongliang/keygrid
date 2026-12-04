@@ -173,6 +173,14 @@ var providerPresets = []ProviderPreset{
 		Description: "Trae（字节跳动 marscode）",
 	},
 	{
+		Key: "trae-cn", Kind: "oauth", Protocol: "openai",
+		BaseURL:     "https://trae-api-cn.mchost.guru",
+		SignupURL:   "https://www.trae.cn",
+		Models:      []string{"Doubao-Seed-2.0-Code", "Doubao-Seed-2.0-pro", "DeepSeek-V3.2", "GLM-5.3-Flash", "GLM-5.1", "Kimi-K2.5", "MiniMax-M2.5"},
+		AuthMode:    "网页 OAuth 授权（Trae CN 国内版；授权后粘贴回调 URL 或 Cloud-IDE-JWT）",
+		Description: "Trae CN（字节跳动 Trae 国内版订阅，支持动态模型目录与自动续期）",
+	},
+	{
 		Key: "codebuddy-cn", Kind: "oauth", Protocol: "openai",
 		BaseURL:     "https://copilot.tencent.com/v2",
 		SignupURL:   "https://copilot.tencent.com",

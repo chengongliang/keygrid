@@ -11,6 +11,7 @@ const ICON_ALIASES: Record<string, string> = {
   'qoder-cn': 'qoder',
   'qoder-pat': 'qoder',
   'qoder-cn-pat': 'qoder',
+  'trae-cn': 'trae',
 }
 
 // api_key 渠道按 base_url host 匹配预设平台（与后端 presets.go 的 base_url 对应；

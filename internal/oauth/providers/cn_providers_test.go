@@ -484,7 +484,7 @@ func TestCodeBuddyRefreshHeader(t *testing.T) {
 // ---- 注册表完整性 ----
 
 func TestAdaptersRegistered(t *testing.T) {
-	for _, key := range []string{"iflow", "qoder", "trae", "codebuddy-cn"} {
+	for _, key := range []string{"iflow", "qoder", "qoder-cn", "trae", "trae-cn", "codebuddy-cn"} {
 		a, ok := oauth.Lookup(key)
 		if !ok {
 			t.Fatalf("adapter %q not registered", key)

@@ -123,6 +123,11 @@ func (h *TestHandler) TestModelStream(w http.ResponseWriter, r *http.Request) {
 		emit()
 		return
 	}
+	if relay.IsTraeCNProvider(p) {
+		setQoderProbeResult(&res, relay.TraeCNProbe(r.Context(), client, secret, credExtra, p, res.Model, prompt, maxTokens, true))
+		emit()
+		return
+	}
 
 	upReq, err := buildUpstreamChatProbeReq(r.Context(), p, secret, credExtra["chatgptAccountId"], res.Model, prompt, maxTokens, true)
 	if err != nil {

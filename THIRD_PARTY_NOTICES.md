@@ -74,5 +74,7 @@ SOFTWARE.
 ## 其他参考项目
 
 以下项目为设计与实现提供参考（未直接复制代码），一并致谢：
-[octopus](https://github.com/bestruirui/octopus)
-[OpenAI Codex CLI](https://github.com/openai/codex) 等，完整列表见 README 致谢章节。
+[octopus](https://github.com/bestruirui/octopus)、
+[OpenAI Codex CLI](https://github.com/openai/codex)、
+[trae-cn-provider](https://github.com/JsonLing/trae-cn-provider)（Trae CN OAuth 网页授权、设备证明刷新及 `/api/agent/v3/llm_utils_chat` 协议参考）与
+[trae-credential-reverse-engineering](https://github.com/bluechonk/trae-credential-reverse-engineering) 等，完整列表见 README 致谢章节。

@@ -359,7 +359,7 @@ func (h *Handler) relayCore(w http.ResponseWriter, r *http.Request, entry string
 			}
 			target = upstreamTargetAnthropic(cand.provider.BaseURL)
 		default:
-			upstreamBody = buildUpstreamBody(req.Pivot, req.Model, cand.upModel)
+			upstreamBody = chatUpstreamBody(cand.provider, req.Pivot, req.Model, cand.upModel)
 			target = upstreamTarget(cand.provider.BaseURL)
 		}
 
@@ -403,6 +403,9 @@ func (h *Handler) relayCore(w http.ResponseWriter, r *http.Request, entry string
 		default:
 			if IsQoderProvider(cand.provider) {
 				status, usage, callErr = h.upstreamCallQoder(r.Context(), client, apiKey, tokenExtra,
+					cand.provider, cand.upModel, upstreamBody, req.Stream, entry, responseWriter, ua)
+			} else if IsTraeCNProvider(cand.provider) {
+				status, usage, callErr = h.upstreamCallTraeCN(r.Context(), client, apiKey, tokenExtra,
 					cand.provider, cand.upModel, upstreamBody, req.Stream, entry, responseWriter, ua)
 			} else {
 				status, usage, callErr = h.upstreamCall(r.Context(), client, target, apiKey,
@@ -620,6 +623,16 @@ func buildUpstreamBody(original []byte, reqModel, upstreamModel string) []byte {
 // developerRoleToken developer role 的字节探测串：命中才做 JSON 重写，
 // 无 developer 的热路径零解析开销。
 var developerRoleToken = []byte(`"developer"`)
+
+// chatUpstreamBody chat 入口的请求体：渠道声明了 openai 原生直通时只换 model，
+// 保留 developer role 等原生语义；否则做 developer→system 兼容归一化。
+// Qoder PAT 不走直通（它依赖归一化后的 chat 形状）。
+func chatUpstreamBody(p *model.Provider, pivot []byte, reqModel, upModel string) []byte {
+	if supportsNativeProto(p, protoOpenAI) && !IsQoderProvider(p) && !IsTraeCNProvider(p) {
+		return replaceModelIfNeeded(pivot, reqModel, upModel)
+	}
+	return buildUpstreamBody(pivot, reqModel, upModel)
+}
 
 // normalizeDeveloperRoles 把 messages[].role == "developer" 归一化为 "system"。
 func normalizeDeveloperRoles(body map[string]any) {

@@ -80,10 +80,12 @@ func (h *TestHandler) TestProvider(w http.ResponseWriter, r *http.Request) {
 	modelName := "gpt-4o-mini"
 	if relay.IsQoderProvider(p) {
 		modelName = "auto"
+	} else if relay.IsTraeCNProvider(p) {
+		modelName = "Doubao-Seed-2.0-Code"
 	}
 	for k, upstream := range p.ModelMap {
 		modelName = k
-		if relay.IsQoderProvider(p) && upstream != "" {
+		if (relay.IsQoderProvider(p) || relay.IsTraeCNProvider(p)) && upstream != "" {
 			modelName = upstream
 		}
 		break
@@ -142,6 +144,10 @@ func credentialSecretForTest(cred *model.Credential) (string, map[string]string,
 func probeUpstream(ctx context.Context, client *http.Client, p *model.Provider, secret string, extra map[string]string, model string) (int, int64, string) {
 	if relay.IsQoderProvider(p) {
 		probe := relay.QoderProbe(ctx, client, secret, extra, p, model, "ping", 1, false)
+		return probe.Status, probe.LatencyMS, probe.Error
+	}
+	if relay.IsTraeCNProvider(p) {
+		probe := relay.TraeCNProbe(ctx, client, secret, extra, p, model, "ping", 1, false)
 		return probe.Status, probe.LatencyMS, probe.Error
 	}
 	var target string

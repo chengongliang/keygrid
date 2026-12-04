@@ -117,6 +117,17 @@ func (h *TestHandler) FetchUpstreamModels(w http.ResponseWriter, r *http.Request
 		emit()
 		return
 	}
+	if relay.IsTraeCNProvider(p) {
+		res.Models, err = relay.TraeCNModels(r.Context(), client, secret, credExtra, p)
+		res.Status = http.StatusOK
+		if err != nil {
+			res.Error = err.Error()
+		} else {
+			res.OK = true
+		}
+		emit()
+		return
+	}
 
 	models, status, errMsg := fetchAndParseUpstreamModels(r.Context(), client, p.BaseURL, secret)
 	res.Status = status
@@ -236,6 +247,17 @@ func (h *TestHandler) ProbeModels(w http.ResponseWriter, r *http.Request) {
 	}
 	if relay.IsQoderProvider(probeProvider) {
 		res.Models, err = relay.QoderModels(r.Context(), client, secret, credExtra, probeProvider)
+		res.Status = http.StatusOK
+		if err != nil {
+			res.Error = err.Error()
+		} else {
+			res.OK = true
+		}
+		emit()
+		return
+	}
+	if relay.IsTraeCNProvider(probeProvider) {
+		res.Models, err = relay.TraeCNModels(r.Context(), client, secret, credExtra, probeProvider)
 		res.Status = http.StatusOK
 		if err != nil {
 			res.Error = err.Error()
@@ -383,6 +405,11 @@ func (h *TestHandler) TestModel(w http.ResponseWriter, r *http.Request) {
 	}
 	if relay.IsQoderProvider(p) {
 		setQoderProbeResult(&res, relay.QoderProbe(r.Context(), client, secret, credExtra, p, res.Model, prompt, maxTokens, req.Stream))
+		emit()
+		return
+	}
+	if relay.IsTraeCNProvider(p) {
+		setQoderProbeResult(&res, relay.TraeCNProbe(r.Context(), client, secret, credExtra, p, res.Model, prompt, maxTokens, req.Stream))
 		emit()
 		return
 	}
