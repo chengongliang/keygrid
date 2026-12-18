@@ -18,7 +18,27 @@ import (
 	"github.com/chengongliang/keygrid/internal/quota"
 	"github.com/chengongliang/keygrid/internal/server/middleware"
 	"github.com/chengongliang/keygrid/internal/server/resp"
+	"github.com/chengongliang/keygrid/internal/telemetry"
 )
+
+// ttftTrackingWriter 捕获首字节回写时刻以计算流式/非流式 TTFT，同时完整保留 http.Flusher。
+type ttftTrackingWriter struct {
+	http.ResponseWriter
+	firstWrite time.Time
+}
+
+func (tw *ttftTrackingWriter) Write(p []byte) (int, error) {
+	if tw.firstWrite.IsZero() && len(p) > 0 {
+		tw.firstWrite = time.Now()
+	}
+	return tw.ResponseWriter.Write(p)
+}
+
+func (tw *ttftTrackingWriter) Flush() {
+	if fl, ok := tw.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+	}
+}
 
 // Handler 转发引擎：OpenAI 兼容、SSE 流式、failover、熔断、限流、异步记账。
 // 多协议入口：/v1/chat/completions（openai）、/v1/messages（anthropic）、
@@ -189,6 +209,17 @@ func (h *Handler) relayEntry(w http.ResponseWriter, r *http.Request, entry strin
 // pivot 已按入口协议解析好；每个渠道按自身协议（channelProto）生成上游请求、
 // 调用并把响应回转成入口格式。
 func (h *Handler) relayCore(w http.ResponseWriter, r *http.Request, entry string, req relayRequest, start time.Time) {
+	ctx, gwSpan := telemetry.StartSpan(r.Context(), "keygrid/relay", "gen_ai.gateway."+entry, telemetry.SpanKindInternal,
+		telemetry.Str(telemetry.AttrGenAISystem, "keygrid"),
+		telemetry.Str(telemetry.AttrGenAIOperationName, entry),
+		telemetry.Str(telemetry.AttrGenAIRequestModel, req.Model),
+		telemetry.Str("keygrid.entry_protocol", entry),
+		telemetry.Bool("keygrid.stream", req.Stream),
+	)
+	defer gwSpan.End()
+	r = r.WithContext(ctx)
+	traceID := telemetry.TraceIDFromContext(ctx)
+
 	userID := middleware.UserID(r.Context())
 	apiKeyID := middleware.APIKeyID(r.Context())
 	// 客户端 UA：默认策略下透传给上游（渠道可改为固定/自定义，见 ua.go）
@@ -246,10 +277,18 @@ func (h *Handler) relayCore(w http.ResponseWriter, r *http.Request, entry string
 
 	// 1.5 同优先级多副本池：Prefix/Session 亲和 + 并发/vLLM 水线重排（严格不跨用户、不跨 priority）
 	var affinityKey string
+	var affinityHit bool
 	if h.Router != nil && len(cands) > 1 {
 		affinityKey, _ = ExtractAffinityKey(r, entry, req, h.Router.cfg.MinPrefixBytes)
-		cands, _ = h.Router.Order(userID, req.Model, affinityKey, cands, h.Breaker)
+		var decision RouteDecision
+		cands, decision = h.Router.Order(userID, req.Model, affinityKey, cands, h.Breaker)
+		affinityHit = decision.Reason == "affinity_hit"
+		gwSpan.SetAttributes(
+			telemetry.Bool("keygrid.routing.affinity_hit", affinityHit),
+			telemetry.Str("keygrid.routing.reason", decision.Reason),
+		)
 	}
+	attempts := 0
 
 	// 2. 依序尝试渠道：熔断检查 → 解密凭据 → 调上游；失败 failover
 	var lastStatus int
@@ -403,9 +442,10 @@ func (h *Handler) relayCore(w http.ResponseWriter, r *http.Request, entry string
 			breakerFail(cand.provider)
 			h.Router.Invalidate(userID, req.Model, affinityKey, cand.provider.ID)
 			lastErrMsg = perr.Error()
-			h.noteFailure(userID, apiKeyID, cand.provider.ID, req.Model, errKindProxy, 0, lastErrMsg, start)
+			h.noteFailureWithTrace(traceID, userID, apiKeyID, cand.provider.ID, req.Model, errKindProxy, 0, lastErrMsg, start)
 			continue
 		}
+		client = telemetry.WrapHTTPClient(client)
 
 		// 上游 UA：默认透传客户端（Codex/xAI OAuth 渠道保持固定值），渠道可自定义/强制透传
 		ua := ResolveUserAgent(cand.provider, proto, clientUA)
@@ -414,10 +454,23 @@ func (h *Handler) relayCore(w http.ResponseWriter, r *http.Request, entry string
 		var usage UsageRecord
 		var callErr error
 		lastUpstreamErr = nil
+		attempts++
+		attemptStart := time.Now()
+		attemptCtx, upSpan := telemetry.StartSpan(r.Context(), "keygrid/relay", "gen_ai.client."+proto, telemetry.SpanKindClient,
+			telemetry.Str(telemetry.AttrGenAISystem, proto),
+			telemetry.Str(telemetry.AttrGenAIProviderName, cand.provider.Name),
+			telemetry.Str(telemetry.AttrGenAIOperationName, entry),
+			telemetry.Str(telemetry.AttrGenAIRequestModel, cand.upModel),
+			telemetry.Int64("keygrid.provider.id", cand.provider.ID),
+			telemetry.Str("keygrid.channel_protocol", proto),
+			telemetry.Bool("keygrid.stream", req.Stream),
+			telemetry.Int("keygrid.failover.attempt", attempts),
+		)
 		// 仅经过 pivot 的 Responses 请求需要还原工具；每次重试使用独立状态。
-		responseWriter := w
+		ttftWriter := &ttftTrackingWriter{ResponseWriter: w}
+		responseWriter := http.ResponseWriter(ttftWriter)
 		if entry == protoResponses && proto != protoResponses {
-			responseWriter = bridgeResponsesTools(w, req.Raw)
+			responseWriter = bridgeResponsesTools(ttftWriter, req.Raw)
 		}
 		// 统计归一化物理上游节点的实时在途并发（跨用户聚合，单渠道请求也计入以保护共享节点）；
 		// 使用立即执行的闭包 + defer 确保本次尝试结束后（含异常 panic）立刻归还，不拖延到 failover 结束。
@@ -428,34 +481,70 @@ func (h *Handler) relayCore(w http.ResponseWriter, r *http.Request, entry string
 			case protoResponses:
 				switch {
 				case IsXAIProvider(cand.provider):
-					status, usage, callErr = h.upstreamCallXAI(r.Context(), client, target, apiKey,
-						upstreamBody, req.Stream, entry, w, ua, XAIVersionUA(cand.provider))
+					status, usage, callErr = h.upstreamCallXAI(attemptCtx, client, target, apiKey,
+						upstreamBody, req.Stream, entry, ttftWriter, ua, XAIVersionUA(cand.provider))
 				case IsCodexProvider(cand.provider):
-					status, usage, callErr = h.upstreamCallCodex(r.Context(), client, target, apiKey,
-						tokenExtra["chatgptAccountId"], upstreamBody, req.Stream, entry, w, cand.provider, ua)
+					status, usage, callErr = h.upstreamCallCodex(attemptCtx, client, target, apiKey,
+						tokenExtra["chatgptAccountId"], upstreamBody, req.Stream, entry, ttftWriter, cand.provider, ua)
 				default:
-					status, usage, callErr = h.upstreamCallStandardResponses(r.Context(), client, target, apiKey,
-						upstreamBody, req.Stream, entry, w, ua)
+					status, usage, callErr = h.upstreamCallStandardResponses(attemptCtx, client, target, apiKey,
+						upstreamBody, req.Stream, entry, ttftWriter, ua)
 				}
 			case protoAnthropic:
-				status, usage, callErr = h.upstreamCallAnthropic(r.Context(), client, target, cand.provider,
+				status, usage, callErr = h.upstreamCallAnthropic(attemptCtx, client, target, cand.provider,
 					apiKey, upstreamBody, req.Stream, entry, responseWriter, ua, r.Header)
 			default:
 				if IsQoderProvider(cand.provider) {
-					status, usage, callErr = h.upstreamCallQoder(r.Context(), client, apiKey, tokenExtra,
+					status, usage, callErr = h.upstreamCallQoder(attemptCtx, client, apiKey, tokenExtra,
 						cand.provider, cand.upModel, upstreamBody, req.Stream, entry, responseWriter, ua)
 				} else if IsTraeCNProvider(cand.provider) {
-					status, usage, callErr = h.upstreamCallTraeCN(r.Context(), client, apiKey, tokenExtra,
+					status, usage, callErr = h.upstreamCallTraeCN(attemptCtx, client, apiKey, tokenExtra,
 						cand.provider, cand.upModel, upstreamBody, req.Stream, entry, responseWriter, ua)
 				} else {
-					status, usage, callErr = h.upstreamCall(r.Context(), client, target, apiKey,
+					status, usage, callErr = h.upstreamCall(attemptCtx, client, target, apiKey,
 						upstreamBody, req.Stream, entry, responseWriter, ua)
 				}
 			}
 		}()
 
-		// 记账（含失败请求：tokens=0，status/latency 保留）
-		h.recordUsage(r.Context(), userID, apiKeyID, cand.provider.ID, cand.provider, req.Model, usage, status, time.Since(start))
+		attemptDur := time.Since(attemptStart)
+		ttftDur := attemptDur
+		if !ttftWriter.firstWrite.IsZero() && ttftWriter.firstWrite.After(attemptStart) {
+			ttftDur = ttftWriter.firstWrite.Sub(attemptStart)
+		}
+		upAttrs := []telemetry.Attribute{
+			telemetry.Int("http.response.status_code", status),
+			telemetry.Float(telemetry.AttrGenAITTFT, ttftDur.Seconds()),
+		}
+		if usage.Model != "" {
+			upAttrs = append(upAttrs, telemetry.Str(telemetry.AttrGenAIResponseModel, usage.Model))
+		}
+		if usage.PromptTokens > 0 {
+			upAttrs = append(upAttrs, telemetry.Int(telemetry.AttrGenAIInputTokens, usage.PromptTokens))
+		}
+		if usage.CompletionTokens > 0 {
+			upAttrs = append(upAttrs, telemetry.Int(telemetry.AttrGenAIOutputTokens, usage.CompletionTokens))
+			if usage.CompletionTokens > 1 && attemptDur > ttftDur {
+				tpot := (attemptDur - ttftDur).Seconds() / float64(usage.CompletionTokens-1)
+				upAttrs = append(upAttrs, telemetry.Float(telemetry.AttrGenAITPOT, tpot))
+			}
+		}
+		upSpan.SetAttributes(upAttrs...)
+		if callErr != nil || status >= 400 {
+			errMsg := ""
+			if callErr != nil {
+				errMsg = callErr.Error()
+			} else {
+				errMsg = http.StatusText(status)
+			}
+			upSpan.SetStatus(telemetry.StatusError, errMsg)
+		} else {
+			upSpan.SetStatus(telemetry.StatusOK, "")
+		}
+		upSpan.End()
+
+		// 记账（含失败请求：tokens=0，status/latency/trace_id 保留）
+		h.recordUsage(attemptCtx, userID, apiKeyID, cand.provider.ID, cand.provider, req.Model, usage, status, time.Since(start))
 
 		if callErr != nil && callErr != errClientGone {
 			// 客户端取消会让上游 Body.Read 返回 context canceled，而不一定被
@@ -481,7 +570,7 @@ func (h *Handler) relayCore(w http.ResponseWriter, r *http.Request, entry string
 				// 流式响应已开始后上游中断（客户端看到截断）
 				kind = errKindStreamAborted
 			}
-			h.noteFailure(userID, apiKeyID, cand.provider.ID, req.Model, kind, status, upstreamFailureDetail(callErr), start)
+			h.noteFailureWithTrace(traceID, userID, apiKeyID, cand.provider.ID, req.Model, kind, status, upstreamFailureDetail(callErr), start)
 			lastStatus = status
 			lastErrMsg = "upstream " + cand.provider.Name + " failed: " + callErr.Error()
 			lastErrDetail = ""
@@ -512,7 +601,7 @@ func (h *Handler) relayCore(w http.ResponseWriter, r *http.Request, entry string
 			h.Router.Invalidate(userID, req.Model, affinityKey, cand.provider.ID)
 			lastStatus = status
 			lastErrMsg = "upstream " + cand.provider.Name + " returned " + http.StatusText(status)
-			h.noteFailure(userID, apiKeyID, cand.provider.ID, req.Model, classifyUpstreamStatus(status), status,
+			h.noteFailureWithTrace(traceID, userID, apiKeyID, cand.provider.ID, req.Model, classifyUpstreamStatus(status), status,
 				lastErrMsg+"（上游未返回错误详情）", start)
 			if req.Stream && status > 0 {
 				return // 流已透传错误状态，无法重试
@@ -525,13 +614,31 @@ func (h *Handler) relayCore(w http.ResponseWriter, r *http.Request, entry string
 			h.Breaker.OnSuccess(cand.provider.ID)
 		}
 		h.Router.RecordSuccess(userID, req.Model, affinityKey, cand.provider.ID)
+		gwSpan.SetAttributes(
+			telemetry.Int("keygrid.failover.attempts", attempts),
+			telemetry.Int64("keygrid.provider.id", cand.provider.ID),
+			telemetry.Int(telemetry.AttrGenAIInputTokens, usage.PromptTokens),
+			telemetry.Int(telemetry.AttrGenAIOutputTokens, usage.CompletionTokens),
+			telemetry.Float(telemetry.AttrGenAITTFT, ttftDur.Seconds()),
+		)
+		gwSpan.SetStatus(telemetry.StatusOK, "")
+		if traceID != "" {
+			log.Printf(`{"component":"keygrid-relay","event":"relay_ok","trace_id":%q,"span_id":%q,"model":%q,"provider_id":%d,"entry":%q,"stream":%v,"status":%d,"latency_ms":%d,"ttft_ms":%d,"input_tokens":%d,"output_tokens":%d,"attempts":%d}`,
+				traceID, telemetry.SpanIDFromContext(ctx), req.Model, cand.provider.ID, entry, req.Stream, status, time.Since(start).Milliseconds(), ttftDur.Milliseconds(), usage.PromptTokens, usage.CompletionTokens, attempts)
+		}
 		return
 	}
 
 	if lastStatus == 0 {
 		lastStatus = http.StatusServiceUnavailable
 	}
-	log.Printf("[relay] all channels failed for model %s user=%d: %s", req.Model, userID, lastErrMsg)
+	gwSpan.SetAttributes(
+		telemetry.Int("keygrid.failover.attempts", attempts),
+		telemetry.Int("http.response.status_code", lastStatus),
+	)
+	gwSpan.SetStatus(telemetry.StatusError, lastErrMsg)
+	log.Printf(`{"component":"keygrid-relay","event":"relay_failed","trace_id":%q,"span_id":%q,"model":%q,"user_id":%d,"status":%d,"attempts":%d,"error":%q}`,
+		traceID, telemetry.SpanIDFromContext(ctx), req.Model, userID, lastStatus, attempts, lastErrMsg)
 	if lastUpstreamErr != nil && gatewayUpstreamError(w, entry, lastUpstreamErr) {
 		return
 	}
@@ -574,6 +681,7 @@ func (h *Handler) recordUsage(ctx context.Context, userID, apiKeyID, providerID 
 		completionTokens: usage.CompletionTokens,
 		statusCode:       status,
 		latencyMs:        int(latency.Milliseconds()),
+		traceID:          telemetry.TraceIDFromContext(ctx),
 		cost:             cost,
 	}
 	if h.Usage != nil {
@@ -590,6 +698,7 @@ func (h *Handler) recordUsage(ctx context.Context, userID, apiKeyID, providerID 
 		CompletionTokens: e.completionTokens,
 		StatusCode:       e.statusCode,
 		LatencyMs:        e.latencyMs,
+		TraceID:          e.traceID,
 		Cost:             e.cost,
 	}
 	if h.Op == nil {
@@ -603,6 +712,10 @@ func (h *Handler) recordUsage(ctx context.Context, userID, apiKeyID, providerID 
 // 调用点覆盖「无候选渠道 / 熔断中 / 凭据问题 / 协议转换 / 代理配置 / 上游调用」
 // 全部失败分支；客户端主动断开不计（不是渠道问题）。
 func (h *Handler) noteFailure(userID, apiKeyID, providerID int64, modelName, kind string, status int, msg string, start time.Time) {
+	h.noteFailureWithTrace("", userID, apiKeyID, providerID, modelName, kind, status, msg, start)
+}
+
+func (h *Handler) noteFailureWithTrace(traceID string, userID, apiKeyID, providerID int64, modelName, kind string, status int, msg string, start time.Time) {
 	if h.Op == nil || kind == "" {
 		return
 	}
@@ -615,6 +728,7 @@ func (h *Handler) noteFailure(userID, apiKeyID, providerID int64, modelName, kin
 		StatusCode: status,
 		Message:    truncateErrMessage(normalizeErrWhitespace(msg)),
 		LatencyMs:  int(time.Since(start).Milliseconds()),
+		TraceID:    traceID,
 	}
 	if h.ErrSink != nil {
 		h.ErrSink.Record(row)

@@ -23,6 +23,7 @@ type usageEntry struct {
 	completionTokens int
 	statusCode       int
 	latencyMs        int
+	traceID          string
 	cost             float64 // USD（请求时价格快照；未定价模型 0）
 }
 
@@ -109,6 +110,7 @@ func (uw *UsageWriter) run() {
 				CompletionTokens: e.completionTokens,
 				StatusCode:       e.statusCode,
 				LatencyMs:        e.latencyMs,
+				TraceID:          e.traceID,
 				Cost:             e.cost,
 			})
 			if len(batch) >= uw.batch {

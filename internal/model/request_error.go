@@ -24,6 +24,7 @@ type RequestError struct {
 	StatusCode int       `json:"status_code"`
 	Message    string    `json:"message"` // 上游错误摘要，截断到 512 字符
 	LatencyMs  int       `json:"latency_ms"`
+	TraceID    string    `gorm:"index;default:''" json:"trace_id,omitempty"`
 	CreatedAt  time.Time `gorm:"index:idx_reqerr_user_time,priority:2;index:idx_reqerr_provider_time,priority:2;index:idx_reqerr_cleanup" json:"created_at"`
 }
 

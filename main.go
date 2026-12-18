@@ -18,6 +18,7 @@ import (
 	"github.com/chengongliang/keygrid/internal/op"
 	"github.com/chengongliang/keygrid/internal/server/router"
 	"github.com/chengongliang/keygrid/internal/task"
+	"github.com/chengongliang/keygrid/internal/telemetry"
 
 	// 注册 kimi/openai/anthropic 适配器
 	_ "github.com/chengongliang/keygrid/internal/oauth/providers"
@@ -30,6 +31,8 @@ func main() {
 	if err := cfg.Validate(); err != nil {
 		log.Fatalf("[conf] %v", err)
 	}
+
+	telemetry.Init(telemetry.LoadConfigFromEnv("keygrid"))
 
 	crypto.InitFromSecret(cfg.MasterKey)
 
@@ -88,4 +91,5 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
+	_ = telemetry.Shutdown(shutdownCtx)
 }

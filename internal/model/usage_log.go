@@ -17,6 +17,8 @@ type UsageLog struct {
 	CompletionTokens int    `json:"completion_tokens"`
 	StatusCode       int    `json:"status_code"`
 	LatencyMs        int    `json:"latency_ms"`
+	// TraceID W3C 分布式追踪 ID（仅元数据，用于串联网关日志与上游 vLLM Trace）
+	TraceID string `gorm:"index;default:''" json:"trace_id,omitempty"`
 	// Cost 本次请求费用（USD，请求完成时价格快照；未定价模型为 0）。只记金额元数据，不落内容。
 	Cost      float64   `gorm:"default:0" json:"cost"`
 	CreatedAt time.Time `json:"created_at"`

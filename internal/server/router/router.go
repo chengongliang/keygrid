@@ -16,6 +16,7 @@ import (
 	mw "github.com/chengongliang/keygrid/internal/server/middleware"
 	"github.com/chengongliang/keygrid/internal/server/resp"
 	"github.com/chengongliang/keygrid/internal/ssrf"
+	"github.com/chengongliang/keygrid/internal/telemetry"
 	"github.com/chengongliang/keygrid/web"
 
 	"github.com/go-chi/chi/v5"
@@ -45,7 +46,7 @@ func NewWithOptions(o *op.Op, cfg *conf.Config, webFS fs.FS) http.Handler {
 
 	// RealIP 仅在可信反向代理后启用（TRUST_PROXY=1）：直连时信任 X-Forwarded-For
 	// 会让调用方伪造客户端 IP，绕过登录限速与 API Key 白名单。
-	mid := []func(http.Handler) http.Handler{chimw.Logger, chimw.Recoverer, mw.CORS(cfg.CORSAllowedOrigins)}
+	mid := []func(http.Handler) http.Handler{telemetry.HTTPMiddleware, chimw.Logger, chimw.Recoverer, mw.CORS(cfg.CORSAllowedOrigins)}
 	if cfg.TrustProxy {
 		mid = append([]func(http.Handler) http.Handler{chimw.RealIP}, mid...)
 	}
