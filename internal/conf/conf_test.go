@@ -36,3 +36,51 @@ func TestLoadDefaultsAreRejected(t *testing.T) {
 		t.Fatal("Validate() should reject built-in defaults")
 	}
 }
+
+// TestLoadRoutingConfigDefaultsAndOverrides 验证亲和路由与水线配置的默认值与环境变量覆盖。
+func TestLoadRoutingConfigDefaultsAndOverrides(t *testing.T) {
+	for _, k := range []string{
+		"ROUTING_AFFINITY_ENABLED",
+		"ROUTING_AFFINITY_TTL",
+		"ROUTING_MAX_INFLIGHT",
+		"ROUTING_INFLIGHT_SKEW",
+		"ROUTING_VLLM_METRICS_ENABLED",
+		"ROUTING_VLLM_METRICS_INTERVAL",
+		"ROUTING_VLLM_KV_WATERMARK",
+		"ROUTING_VLLM_WAITING_WATERMARK",
+	} {
+		t.Setenv(k, "")
+	}
+	cfg := Load()
+	if !cfg.Routing.AffinityEnabled ||
+		cfg.Routing.AffinityTTL != 600 ||
+		cfg.Routing.MaxInflight != 12 ||
+		cfg.Routing.InflightSkew != 4 ||
+		cfg.Routing.VLLMMetricsEnabled ||
+		cfg.Routing.VLLMMetricsInterval != 10 ||
+		cfg.Routing.VLLMKVWatermark != 0.65 ||
+		cfg.Routing.VLLMWaitingWatermark != 2 {
+		t.Fatalf("unexpected default routing config: %+v", cfg.Routing)
+	}
+
+	t.Setenv("ROUTING_AFFINITY_ENABLED", "false")
+	t.Setenv("ROUTING_AFFINITY_TTL", "900")
+	t.Setenv("ROUTING_MAX_INFLIGHT", "0")
+	t.Setenv("ROUTING_INFLIGHT_SKEW", "6")
+	t.Setenv("ROUTING_VLLM_METRICS_ENABLED", "1")
+	t.Setenv("ROUTING_VLLM_METRICS_INTERVAL", "5")
+	t.Setenv("ROUTING_VLLM_KV_WATERMARK", "0.72")
+	t.Setenv("ROUTING_VLLM_WAITING_WATERMARK", "3")
+
+	cfg2 := Load()
+	if cfg2.Routing.AffinityEnabled ||
+		cfg2.Routing.AffinityTTL != 900 ||
+		cfg2.Routing.MaxInflight != 0 ||
+		cfg2.Routing.InflightSkew != 6 ||
+		!cfg2.Routing.VLLMMetricsEnabled ||
+		cfg2.Routing.VLLMMetricsInterval != 5 ||
+		cfg2.Routing.VLLMKVWatermark != 0.72 ||
+		cfg2.Routing.VLLMWaitingWatermark != 3 {
+		t.Fatalf("unexpected overridden routing config: %+v", cfg2.Routing)
+	}
+}

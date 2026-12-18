@@ -2,6 +2,7 @@ package router
 
 import (
 	"io/fs"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -107,6 +108,25 @@ func NewWithOptions(o *op.Op, cfg *conf.Config, webFS fs.FS) http.Handler {
 
 	// SSRF 防护 transport（上游转发强制走私网拒绝 Dialer）
 	relayH.HTTPClient = &http.Client{Timeout: 10 * time.Minute, Transport: ssrf.SafeTransport(10 * time.Minute)}
+
+	// 同优先级 Prefix/Session 亲和 + 并发水线 + 可选 vLLM KV 水线路由
+	if cfg != nil && cfg.Routing.AffinityEnabled {
+		var vllmMetrics *relay.VLLMMetricsCollector
+		if cfg.Routing.VLLMMetricsEnabled {
+			vllmMetrics = relay.NewVLLMMetricsCollector(time.Duration(cfg.Routing.VLLMMetricsInterval) * time.Second)
+		}
+		relayH.SetRouter(relay.NewAffinityRouter(relay.AffinityConfig{
+			TTL:              time.Duration(cfg.Routing.AffinityTTL) * time.Second,
+			MaxInflight:      cfg.Routing.MaxInflight,
+			InflightSkew:     cfg.Routing.InflightSkew,
+			KVWatermark:      cfg.Routing.VLLMKVWatermark,
+			WaitingWatermark: float64(cfg.Routing.VLLMWaitingWatermark),
+		}, vllmMetrics))
+		log.Printf("[routing] affinity router enabled (ttl=%ds max_inflight=%d skew=%d vllm_metrics=%v interval=%ds kv=%.2f waiting=%d)",
+			cfg.Routing.AffinityTTL, cfg.Routing.MaxInflight, cfg.Routing.InflightSkew,
+			cfg.Routing.VLLMMetricsEnabled, cfg.Routing.VLLMMetricsInterval,
+			cfg.Routing.VLLMKVWatermark, cfg.Routing.VLLMWaitingWatermark)
+	}
 
 	// 健康检查
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {

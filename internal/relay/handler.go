@@ -42,9 +42,13 @@ type Handler struct {
 	OAuthLead time.Duration
 	// QuotaSyncer 额度同步器（nil = 不做 x-codex-* 响应头被动观察）
 	QuotaSyncer *quota.Syncer
+	// Router 同优先级 Prefix/Session 亲和 + 并发/vLLM 双水线路由器（nil = 按 buildCandidates 随机序）
+	Router *AffinityRouter
 
-	// 测试注入用
-	Now func() time.Time
+	// 测试注入用（nil 时走默认实现/h.Op）
+	Now               func() time.Time
+	listProvidersHook func(userID int64) ([]model.Provider, error)
+	getCredentialHook func(providerID int64) (*model.Credential, error)
 }
 
 // relayRequest 入口解析结果：model 用于路由/记账，pivot 是渠道无关的中间请求体。
@@ -94,6 +98,23 @@ func (h *Handler) SetOAuthScheduler(s *oauth.Scheduler, lead time.Duration) {
 
 // SetQuotaSyncer 注入额度同步器（x-codex-* 响应头被动观察；nil = 不观察）。
 func (h *Handler) SetQuotaSyncer(s *quota.Syncer) { h.QuotaSyncer = s }
+
+// SetRouter 注入同优先级 Prefix/Session 亲和与双水线路由器（nil = 仅按 priority 降序 + 同级随机）。
+func (h *Handler) SetRouter(r *AffinityRouter) { h.Router = r }
+
+func (h *Handler) listProviders(userID int64) ([]model.Provider, error) {
+	if h.listProvidersHook != nil {
+		return h.listProvidersHook(userID)
+	}
+	return h.Op.ListProviders(userID)
+}
+
+func (h *Handler) getCredentialByProviderID(providerID int64) (*model.Credential, error) {
+	if h.getCredentialHook != nil {
+		return h.getCredentialHook(providerID)
+	}
+	return h.Op.GetCredentialByProviderID(providerID)
+}
 
 // ---- 入口 handlers ----
 
@@ -201,7 +222,7 @@ func (h *Handler) relayCore(w http.ResponseWriter, r *http.Request, entry string
 	}
 
 	// 1. 在 user 自己的渠道池里构建候选（priority 降序 + 同级随机；key 渠道白名单过滤）
-	ps, err := h.Op.ListProviders(userID)
+	ps, err := h.listProviders(userID)
 	if err != nil {
 		h.noteFailure(userID, apiKeyID, 0, req.Model, errKindNoChannel, 0, "list providers failed: "+err.Error(), start)
 		gatewayError(w, entry, http.StatusServiceUnavailable, "no available channel for model "+req.Model)
@@ -221,6 +242,13 @@ func (h *Handler) relayCore(w http.ResponseWriter, r *http.Request, entry string
 			"no available channel for model "+req.Model+" (no channel serves it, or all are disabled)", start)
 		gatewayError(w, entry, http.StatusServiceUnavailable, "no available channel for model "+req.Model)
 		return
+	}
+
+	// 1.5 同优先级多副本池：Prefix/Session 亲和 + 并发/vLLM 水线重排（严格不跨用户、不跨 priority）
+	var affinityKey string
+	if h.Router != nil && len(cands) > 1 {
+		affinityKey, _ = ExtractAffinityKey(r, entry, req, h.Router.cfg.MinPrefixBytes)
+		cands, _ = h.Router.Order(userID, req.Model, affinityKey, cands, h.Breaker)
 	}
 
 	// 2. 依序尝试渠道：熔断检查 → 解密凭据 → 调上游；失败 failover
@@ -255,6 +283,7 @@ func (h *Handler) relayCore(w http.ResponseWriter, r *http.Request, entry string
 				defer h.Breaker.ReleaseOne(cand.provider.ID, probe)
 			}
 			if !allow {
+				h.Router.Invalidate(userID, req.Model, affinityKey, cand.provider.ID)
 				lastErrMsg = "channel " + cand.provider.Name + " circuit open"
 				h.noteFailure(userID, apiKeyID, cand.provider.ID, req.Model, errKindCircuitOpen, 0,
 					"circuit open: tripped by consecutive failures (reset it from the channel health view)", start)
@@ -262,9 +291,10 @@ func (h *Handler) relayCore(w http.ResponseWriter, r *http.Request, entry string
 			}
 		}
 
-		cred, err := h.Op.GetCredentialByProviderID(cand.provider.ID)
+		cred, err := h.getCredentialByProviderID(cand.provider.ID)
 		if err != nil {
 			breakerFail(cand.provider)
+			h.Router.Invalidate(userID, req.Model, affinityKey, cand.provider.ID)
 			lastErrMsg = "credential missing for " + cand.provider.Name
 			h.noteFailure(userID, apiKeyID, cand.provider.ID, req.Model, errKindCredential, 0, lastErrMsg, start)
 			continue
@@ -272,11 +302,13 @@ func (h *Handler) relayCore(w http.ResponseWriter, r *http.Request, entry string
 		apiKey, tokenExtra, credStatus, err := h.credentialSecret(r.Context(), cred, cand.provider)
 		if err != nil {
 			breakerFail(cand.provider)
+			h.Router.Invalidate(userID, req.Model, affinityKey, cand.provider.ID)
 			lastErrMsg = "invalid credential for " + cand.provider.Name + ": " + err.Error()
 			h.noteFailure(userID, apiKeyID, cand.provider.ID, req.Model, errKindCredential, 0, lastErrMsg, start)
 			continue
 		}
 		if credStatus == "revoked" {
+			h.Router.Invalidate(userID, req.Model, affinityKey, cand.provider.ID)
 			lastErrMsg = "channel " + cand.provider.Name + " credential revoked (re-auth required)"
 			h.noteFailure(userID, apiKeyID, cand.provider.ID, req.Model, errKindCredential, 0, lastErrMsg, start)
 			continue
@@ -339,6 +371,7 @@ func (h *Handler) relayCore(w http.ResponseWriter, r *http.Request, entry string
 			}
 			if err != nil {
 				breakerFail(cand.provider)
+				h.Router.Invalidate(userID, req.Model, affinityKey, cand.provider.ID)
 				lastErrMsg = "responses transform failed for " + cand.provider.Name + ": " + err.Error()
 				h.noteFailure(userID, apiKeyID, cand.provider.ID, req.Model, errKindTransform, 0, lastErrMsg, start)
 				continue
@@ -352,6 +385,7 @@ func (h *Handler) relayCore(w http.ResponseWriter, r *http.Request, entry string
 				upstreamBody, err = pivotToAnthropicRequest(req.Pivot, cand.upModel)
 				if err != nil {
 					breakerFail(cand.provider)
+					h.Router.Invalidate(userID, req.Model, affinityKey, cand.provider.ID)
 					lastErrMsg = "anthropic transform failed for " + cand.provider.Name + ": " + err.Error()
 					h.noteFailure(userID, apiKeyID, cand.provider.ID, req.Model, errKindTransform, 0, lastErrMsg, start)
 					continue
@@ -367,6 +401,7 @@ func (h *Handler) relayCore(w http.ResponseWriter, r *http.Request, entry string
 		client, perr := h.clientFor(cand.provider)
 		if perr != nil {
 			breakerFail(cand.provider)
+			h.Router.Invalidate(userID, req.Model, affinityKey, cand.provider.ID)
 			lastErrMsg = perr.Error()
 			h.noteFailure(userID, apiKeyID, cand.provider.ID, req.Model, errKindProxy, 0, lastErrMsg, start)
 			continue
@@ -384,34 +419,40 @@ func (h *Handler) relayCore(w http.ResponseWriter, r *http.Request, entry string
 		if entry == protoResponses && proto != protoResponses {
 			responseWriter = bridgeResponsesTools(w, req.Raw)
 		}
-		switch proto {
-		case protoResponses:
-			switch {
-			case IsXAIProvider(cand.provider):
-				status, usage, callErr = h.upstreamCallXAI(r.Context(), client, target, apiKey,
-					upstreamBody, req.Stream, entry, w, ua, XAIVersionUA(cand.provider))
-			case IsCodexProvider(cand.provider):
-				status, usage, callErr = h.upstreamCallCodex(r.Context(), client, target, apiKey,
-					tokenExtra["chatgptAccountId"], upstreamBody, req.Stream, entry, w, cand.provider, ua)
+		// 统计归一化物理上游节点的实时在途并发（跨用户聚合，单渠道请求也计入以保护共享节点）；
+		// 使用立即执行的闭包 + defer 确保本次尝试结束后（含异常 panic）立刻归还，不拖延到 failover 结束。
+		endInflight := h.Router.Begin(cand.provider.BaseURL)
+		func() {
+			defer endInflight()
+			switch proto {
+			case protoResponses:
+				switch {
+				case IsXAIProvider(cand.provider):
+					status, usage, callErr = h.upstreamCallXAI(r.Context(), client, target, apiKey,
+						upstreamBody, req.Stream, entry, w, ua, XAIVersionUA(cand.provider))
+				case IsCodexProvider(cand.provider):
+					status, usage, callErr = h.upstreamCallCodex(r.Context(), client, target, apiKey,
+						tokenExtra["chatgptAccountId"], upstreamBody, req.Stream, entry, w, cand.provider, ua)
+				default:
+					status, usage, callErr = h.upstreamCallStandardResponses(r.Context(), client, target, apiKey,
+						upstreamBody, req.Stream, entry, w, ua)
+				}
+			case protoAnthropic:
+				status, usage, callErr = h.upstreamCallAnthropic(r.Context(), client, target, cand.provider,
+					apiKey, upstreamBody, req.Stream, entry, responseWriter, ua, r.Header)
 			default:
-				status, usage, callErr = h.upstreamCallStandardResponses(r.Context(), client, target, apiKey,
-					upstreamBody, req.Stream, entry, w, ua)
+				if IsQoderProvider(cand.provider) {
+					status, usage, callErr = h.upstreamCallQoder(r.Context(), client, apiKey, tokenExtra,
+						cand.provider, cand.upModel, upstreamBody, req.Stream, entry, responseWriter, ua)
+				} else if IsTraeCNProvider(cand.provider) {
+					status, usage, callErr = h.upstreamCallTraeCN(r.Context(), client, apiKey, tokenExtra,
+						cand.provider, cand.upModel, upstreamBody, req.Stream, entry, responseWriter, ua)
+				} else {
+					status, usage, callErr = h.upstreamCall(r.Context(), client, target, apiKey,
+						upstreamBody, req.Stream, entry, responseWriter, ua)
+				}
 			}
-		case protoAnthropic:
-			status, usage, callErr = h.upstreamCallAnthropic(r.Context(), client, target, cand.provider,
-				apiKey, upstreamBody, req.Stream, entry, responseWriter, ua, r.Header)
-		default:
-			if IsQoderProvider(cand.provider) {
-				status, usage, callErr = h.upstreamCallQoder(r.Context(), client, apiKey, tokenExtra,
-					cand.provider, cand.upModel, upstreamBody, req.Stream, entry, responseWriter, ua)
-			} else if IsTraeCNProvider(cand.provider) {
-				status, usage, callErr = h.upstreamCallTraeCN(r.Context(), client, apiKey, tokenExtra,
-					cand.provider, cand.upModel, upstreamBody, req.Stream, entry, responseWriter, ua)
-			} else {
-				status, usage, callErr = h.upstreamCall(r.Context(), client, target, apiKey,
-					upstreamBody, req.Stream, entry, responseWriter, ua)
-			}
-		}
+		}()
 
 		// 记账（含失败请求：tokens=0，status/latency 保留）
 		h.recordUsage(r.Context(), userID, apiKeyID, cand.provider.ID, cand.provider, req.Model, usage, status, time.Since(start))
@@ -428,6 +469,9 @@ func (h *Handler) relayCore(w http.ResponseWriter, r *http.Request, entry string
 			// 流式已提交响应后上游半路断流属于传输层故障，按故障计。
 			if channelFailure(callErr, status) {
 				breakerFail(cand.provider)
+				h.Router.Invalidate(userID, req.Model, affinityKey, cand.provider.ID)
+			} else if status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusNotFound {
+				h.Router.Invalidate(userID, req.Model, affinityKey, cand.provider.ID)
 			}
 			kind := errKindTransport
 			switch {
@@ -465,6 +509,7 @@ func (h *Handler) relayCore(w http.ResponseWriter, r *http.Request, entry string
 		if shouldFailover(status, nil) {
 			// 上游返回了 429/5xx 但没附带 error（非标准实现）：与 error 路径共用分类
 			breakerFail(cand.provider)
+			h.Router.Invalidate(userID, req.Model, affinityKey, cand.provider.ID)
 			lastStatus = status
 			lastErrMsg = "upstream " + cand.provider.Name + " returned " + http.StatusText(status)
 			h.noteFailure(userID, apiKeyID, cand.provider.ID, req.Model, classifyUpstreamStatus(status), status,
@@ -479,6 +524,7 @@ func (h *Handler) relayCore(w http.ResponseWriter, r *http.Request, entry string
 		if breakerCheckEnabled(cand.provider) {
 			h.Breaker.OnSuccess(cand.provider.ID)
 		}
+		h.Router.RecordSuccess(userID, req.Model, affinityKey, cand.provider.ID)
 		return
 	}
 
@@ -545,6 +591,9 @@ func (h *Handler) recordUsage(ctx context.Context, userID, apiKeyID, providerID 
 		StatusCode:       e.statusCode,
 		LatencyMs:        e.latencyMs,
 		Cost:             e.cost,
+	}
+	if h.Op == nil {
+		return
 	}
 	_ = h.Op.FlushUsageBatch([]*model.UsageLog{ul}, map[int64]float64{ul.ApiKeyID: ul.Cost})
 }

@@ -41,6 +41,29 @@ type Config struct {
 	OidcClientID     string
 	OidcClientSecret string
 	OidcScopes       []string
+
+	// 智能路由：Prefix/Session 亲和 + 在途并发水线 + 可选 vLLM KV/排队水线
+	Routing RoutingConfig
+}
+
+// RoutingConfig 转发层同优先级候选重排策略配置。
+type RoutingConfig struct {
+	// AffinityEnabled 是否启用 Prefix/Session 亲和与最空闲负载路由（默认开）
+	AffinityEnabled bool
+	// AffinityTTL 亲和条目固定上限 TTL（秒，默认 600；不滑动续期，防单点长周期锁死）
+	AffinityTTL int
+	// MaxInflight 单上游节点硬并发水线（在途请求数 >= 该值触发溢出；0 = 关闭）
+	MaxInflight int
+	// InflightSkew 单上游节点相对同级最空闲兄弟节点的并发倾斜水线（差值 >= 该值触发溢出；0 = 关闭）
+	InflightSkew int
+	// VLLMMetricsEnabled 是否后台拉取私有 vLLM /metrics 获取 KV Cache 与排队水线（默认关，按需开启）
+	VLLMMetricsEnabled bool
+	// VLLMMetricsInterval vLLM /metrics 抓取周期（秒，默认 10）
+	VLLMMetricsInterval int
+	// VLLMKVWatermark vLLM KV Cache 使用率溢出水线（0~1，默认 0.65；0 = 关闭）
+	VLLMKVWatermark float64
+	// VLLMWaitingWatermark vLLM 等待队列长度溢出水线（默认 2；0 = 关闭）
+	VLLMWaitingWatermark int
 }
 
 type DatabaseConfig struct {
@@ -81,6 +104,17 @@ func Load() *Config {
 		OidcClientID:     getEnv("OIDC_CLIENT_ID", ""),
 		OidcClientSecret: getEnv("OIDC_CLIENT_SECRET", ""),
 		OidcScopes:       getEnvList("OIDC_SCOPES"),
+
+		Routing: RoutingConfig{
+			AffinityEnabled:      getEnvBool("ROUTING_AFFINITY_ENABLED", true),
+			AffinityTTL:          getEnvInt("ROUTING_AFFINITY_TTL", 600),
+			MaxInflight:          getEnvInt("ROUTING_MAX_INFLIGHT", 12),
+			InflightSkew:         getEnvInt("ROUTING_INFLIGHT_SKEW", 4),
+			VLLMMetricsEnabled:   getEnvBool("ROUTING_VLLM_METRICS_ENABLED", false),
+			VLLMMetricsInterval:  getEnvInt("ROUTING_VLLM_METRICS_INTERVAL", 10),
+			VLLMKVWatermark:      getEnvFloat("ROUTING_VLLM_KV_WATERMARK", 0.65),
+			VLLMWaitingWatermark: getEnvInt("ROUTING_VLLM_WAITING_WATERMARK", 2),
+		},
 	}
 	if len(cfg.OidcScopes) == 0 {
 		cfg.OidcScopes = []string{"openid", "email", "profile"}
@@ -126,6 +160,15 @@ func getEnvInt(key string, fallback int) int {
 	if v := os.Getenv(key); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			return n
+		}
+	}
+	return fallback
+}
+
+func getEnvFloat(key string, fallback float64) float64 {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			return f
 		}
 	}
 	return fallback
