@@ -185,6 +185,8 @@ type Tracer struct {
 	endpoint string
 	client   *http.Client
 	ch       chan *Span
+	mu       sync.RWMutex
+	closed   bool
 	stopOnce sync.Once
 	done     chan struct{}
 }
@@ -234,7 +236,10 @@ func (t *Tracer) Shutdown(ctx context.Context) error {
 		return nil
 	}
 	t.stopOnce.Do(func() {
+		t.mu.Lock()
+		t.closed = true
 		close(t.ch)
+		t.mu.Unlock()
 	})
 	select {
 	case <-t.done:
@@ -246,6 +251,11 @@ func (t *Tracer) Shutdown(ctx context.Context) error {
 
 func (t *Tracer) enqueue(sp *Span) {
 	if t == nil || t.ch == nil || !sp.sc.Sampled {
+		return
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if t.closed {
 		return
 	}
 	select {
@@ -443,9 +453,28 @@ func (sw *statusWriter) Flush() {
 	}
 }
 
+func shouldSkipHTTPTracing(method, rawPath string) bool {
+	if strings.EqualFold(method, http.MethodOptions) {
+		return true
+	}
+	p := strings.TrimSpace(rawPath)
+	if len(p) > 1 {
+		p = strings.TrimRight(p, "/")
+	}
+	switch p {
+	case "/healthz", "/ping", "/readyz", "/livez", "/metrics", "/api/hello", "/favicon.ico", "/robots.txt":
+		return true
+	}
+	return strings.HasPrefix(p, "/assets/") || strings.HasPrefix(p, "/logos/")
+}
+
 // HTTPMiddleware 为 KeyGrid 入口请求提取/生成 W3C TraceContext 并回写 X-Trace-Id 与 traceparent。
 func HTTPMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if shouldSkipHTTPTracing(r.Method, r.URL.Path) {
+			next.ServeHTTP(w, r)
+			return
+		}
 		ctx := ExtractHTTPHeaders(r.Context(), r.Header)
 		ctx, span := StartSpan(ctx, "keygrid/http", r.Method+" "+r.URL.Path, SpanKindServer,
 			Str("http.request.method", r.Method),

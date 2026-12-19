@@ -87,3 +87,56 @@ func TestHTTPMiddlewareAndUpstreamTracePropagation(t *testing.T) {
 		t.Fatalf("missing resourceSpans in OTLP payload: %s", string(exportedBody))
 	}
 }
+
+func TestHTTPMiddlewareSkipsProbeAndStaticPaths(t *testing.T) {
+	h := HTTPMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	skipped := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/healthz"},
+		{http.MethodGet, "/ping"},
+		{http.MethodHead, "/api/hello"},
+		{http.MethodGet, "/assets/index-OskgKZIJ.js"},
+		{http.MethodGet, "/logos/deepseek.png"},
+		{http.MethodGet, "/favicon.ico"},
+		{http.MethodOptions, "/v1/chat/completions"},
+	}
+	for _, tc := range skipped {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if got := rec.Header().Get("X-Trace-Id"); got != "" {
+			t.Fatalf("expected %s %s to skip tracing, got X-Trace-Id=%q", tc.method, tc.path, got)
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Header().Get("X-Trace-Id") == "" {
+		t.Fatal("expected /v1/chat/completions to emit X-Trace-Id")
+	}
+}
+
+func TestTracerEnqueueAfterShutdownDoesNotPanic(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	Init(Config{
+		Enabled:      true,
+		ServiceName:  "keygrid-shutdown-test",
+		OTLPEndpoint: srv.URL,
+	})
+	_, sp := StartSpan(context.Background(), "keygrid/test", "in-flight", SpanKindInternal)
+	if err := Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown failed: %v", err)
+	}
+	// Ending an in-flight span after Shutdown must be a safe no-op rather than panicking.
+	sp.End()
+}
